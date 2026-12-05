@@ -463,6 +463,9 @@ $script:SpecSortKey = 'Dbm'
 $script:SpecSortDesc = $true
 $script:SpecHover = $null
 $script:SpecCache = @{}
+$script:SpecSelected = ''        # BSSID selected in the table (highlighted on the charts)
+$script:SpecTipAp = $null        # AP under the mouse on the last paint (used for click-to-select)
+$script:SpecRebuilding = $false  # true while the table is being repopulated
 $script:SpecColKeys = @('Connected', 'Ssid', 'Bssid', 'BandNum', 'Channel', 'Width', 'Dbm', 'SignalPct', 'Util', 'Stations', 'Radio', 'Auth')
 $script:SpecColBase = @('●', 'SSID', 'BSSID', 'Band', 'Channel', 'Width', 'Signal (dBm)', 'Signal %', 'Util %', 'Clients', 'Radio', 'Security')
 
@@ -898,6 +901,18 @@ function Build-UI {
     $spec.Add_Resize({ param($s, $e) $s.Invalidate() })
     $spec.Add_MouseMove({ param($s, $e) $script:SpecHover = $e.Location; $s.Invalidate() })
     $spec.Add_MouseLeave({ param($s, $e) $script:SpecHover = $null; $s.Invalidate() })
+    # Click a shape to select its row in the table; click empty space to clear the selection
+    $spec.Add_MouseClick({
+            param($s, $e)
+            $lv = $script:ui.SpecList
+            if ($script:SpecTipAp) {
+                foreach ($row in $lv.Items) {
+                    if ("$($row.Tag)" -eq $script:SpecTipAp.Bssid) { $row.Selected = $true; $row.EnsureVisible(); break }
+                }
+            } else {
+                $lv.SelectedItems.Clear()
+            }
+        })
 
     $stool = New-Ctl Panel @{ Dock = 'Top'; Height = 38; BackColor = $C.Panel }
     $ui.SpecScan = New-FlatButton 'Scan now' 90
@@ -907,7 +922,7 @@ function Build-UI {
     $ui.SpecNote = New-Lbl 'Width, utilization and dBm come from AP beacons  ·  "–" = not advertised' $script:Fonts.Small $C.Muted @{ Anchor = 'Top,Right'; Location = (New-Object System.Drawing.Point(690, 11)); Size = (New-Object System.Drawing.Size(420, 18)); TextAlign = 'MiddleRight' }
     $stool.Controls.AddRange(@($ui.SpecScan, $ui.SpecInfo, $ui.SpecNote))
 
-    $ui.SpecList = New-Ctl ListView @{ Dock = 'Bottom'; Height = 230 }
+    $ui.SpecList = New-Ctl ListView @{ Dock = 'Bottom'; Height = 170 }
     Set-DarkListView $ui.SpecList
     $specW = @(28, 170, 130, 60, 65, 75, 90, 75, 60, 60, 85, 130)
     for ($ci = 0; $ci -lt $script:SpecColBase.Count; $ci++) { [void]$ui.SpecList.Columns.Add($script:SpecColBase[$ci], $specW[$ci]) }
@@ -918,12 +933,21 @@ function Build-UI {
             else { $script:SpecSortKey = $key; $script:SpecSortDesc = ($key -eq 'Dbm' -or $key -eq 'SignalPct' -or $key -eq 'Connected') }
             Update-SpectrumTable
         })
+    $ui.SpecList.MultiSelect = $false
+    $ui.SpecList.Add_SelectedIndexChanged({
+            if ($script:SpecRebuilding) { return }
+            $lv = $script:ui.SpecList
+            $script:SpecSelected = $(if ($lv.SelectedItems.Count -gt 0) { "$($lv.SelectedItems[0].Tag)" } else { '' })
+            $script:ui.SpecGraph.Invalidate()
+        })
     $ui.SpecScan.Add_Click({
             $m = Invoke-WlanScan
             if ($m) { Set-SpecInfo $m $true }
             else { Set-SpecInfo 'Scan requested - results update in a few seconds…' $false; $script:SpectrumNext = [datetime]::Now.AddSeconds(3) }
         })
-    $ui.Pages.Spectrum.Controls.AddRange(@($spec, $stool, $ui.SpecList))
+    # Draggable divider between the charts and the table (added after the fill control, before the list it resizes)
+    $specSplit = New-Ctl Splitter @{ Dock = 'Bottom'; Height = 6; BackColor = $C.Border; MinExtra = 150; MinSize = 60 }
+    $ui.Pages.Spectrum.Controls.AddRange(@($spec, $stool, $specSplit, $ui.SpecList))
 
     # Roaming page
     $ui.RoamList = New-Ctl ListView @{ Dock = 'Fill' }
@@ -1391,8 +1415,9 @@ function Update-SpectrumTable {
     }
     $sorted = @($rows | Sort-Object -Property $script:SpecSortKey -Descending:$script:SpecSortDesc)
 
-    $selected = ''
-    if ($lv.SelectedItems.Count -gt 0) { $selected = "$($lv.SelectedItems[0].Tag)" }
+    $selected = "$($script:SpecSelected)"
+    $found = $false
+    $script:SpecRebuilding = $true
     $lv.BeginUpdate()
     try {
         $lv.Items.Clear()
@@ -1405,9 +1430,10 @@ function Update-SpectrumTable {
             $it.Tag = $r.Bssid
             $it.ForeColor = $(if ($r.Connected) { $C.Accent } else { $C.Text })
             [void]$lv.Items.Add($it)
-            if ($r.Bssid -eq $selected) { $it.Selected = $true }
+            if ($selected -and $r.Bssid -eq $selected) { $it.Selected = $true; $found = $true }
         }
-    } finally { $lv.EndUpdate() }
+    } finally { $lv.EndUpdate(); $script:SpecRebuilding = $false }
+    if (-not $found) { $script:SpecSelected = '' }   # the selected AP is no longer visible
 
     for ($ci = 0; $ci -lt $script:SpecColKeys.Count; $ci++) {
         $arrow = ''
@@ -1442,16 +1468,21 @@ function Draw-Spectrum {
     $secH = ($h - $gap * ($bands.Count - 1)) / $bands.Count
     $ml = 44 * $k; $mr = 14 * $k
     $pw = $w - $ml - $mr
-    if ($pw -lt 120 -or $secH -lt 100) { return }
+    if ($pw -lt 120 -or $secH -lt 70) { return }
     $hov = $script:SpecHover
     $tip = $null
+    $script:SpecTipAp = $null
+    # Selection from the table: the chosen BSSID is highlighted, same-SSID BSSIDs are medium, the rest dim
+    $selB = "$($script:SpecSelected)"
+    $selS = ''
+    if ($selB) { foreach ($q in $aps) { if ($q.Bssid -eq $selB) { $selS = $q.Ssid; break } } }
     $dbmFloor = -100.0; $dbmCeil = -30.0; $span = 70.0
 
     for ($bi = 0; $bi -lt $bands.Count; $bi++) {
         $b = $bands[$bi]
         $y0 = $bi * ($secH + $gap)
-        $top = $y0 + 22 * $k
-        $ph = $secH - 22 * $k - 32 * $k
+        $top = $y0 + 20 * $k
+        $ph = $secH - 20 * $k - 28 * $k
         $bottom = $top + $ph
         $fmin = $b.Min; $frng = $b.Max - $b.Min
         $bandAps = @($aps | Where-Object { $_.BandNum -eq $b.Num })
@@ -1524,9 +1555,11 @@ function Draw-Spectrum {
 
         # curves (weakest first, connected AP on top)
         $g.SetClip([System.Drawing.RectangleF]::new([single]$ml, [single]($top - 1), [single]$pw, [single]($ph + 2)))
-        $ordered = @($bandAps | Sort-Object @{ Expression = { [int]($_.Bssid -eq $conn) } }, Dbm)
+        $ordered = @($bandAps | Sort-Object @{ Expression = { 2 * [int]($selB -ne '' -and $_.Bssid -eq $selB) + [int]($_.Bssid -eq $conn) } }, Dbm)
         foreach ($ap in $ordered) {
             $isConn = ($ap.Bssid -eq $conn)
+            $isSel = ($selB -ne '' -and $ap.Bssid -eq $selB)
+            $isDim = ($selB -ne '' -and -not $isSel)   # only the selected BSSID stays lit; everything else dims
             $hex = Get-ApColor $ap.Ssid
             $dbm = [math]::Max($dbmFloor, [math]::Min($dbmCeil, [double]$ap.Dbm))
             $frac = ($dbm - $dbmFloor) / $span
@@ -1542,10 +1575,12 @@ function Draw-Spectrum {
                 $pts.Add([System.Drawing.PointF]::new([single]$xx, [single]$pt[1]))
             }
             $arr = $pts.ToArray()
-            $fillA = $(if ($isConn) { 110 } else { 55 })
-            $lineW = $(if ($isConn) { 3 } else { 1.5 })
+            $fillA = $(if ($isSel) { 150 } elseif ($isDim) { 15 } elseif ($isConn) { 110 } else { 55 })
+            $lineA = $(if ($isDim) { 70 } else { 235 })
+            $lineW = $(if ($isSel) { 2.5 } elseif ($isConn) { 3 } else { 1.5 })
             $g.FillPolygon((Get-SpecBrush $hex $fillA), $arr)
-            $g.DrawPolygon((Get-SpecPen $hex 235 $lineW), $arr)
+            if ($isSel) { $g.DrawPolygon((Get-SpecPen '#FFFFFF' 255 5), $arr) }   # white halo under the coloured outline
+            $g.DrawPolygon((Get-SpecPen $hex $lineA $lineW), $arr)
 
             if ($hov) {
                 $hx = $hov.X; $hy = $hov.Y
@@ -1564,12 +1599,14 @@ function Draw-Spectrum {
 
         # SSID labels (strongest first; skip any that would overlap an earlier label)
         $placed = New-Object System.Collections.Generic.List[System.Drawing.RectangleF]
-        $labelOrder = @($bandAps | Sort-Object @{ Expression = { [int]($_.Bssid -eq $conn) }; Descending = $true }, @{ Expression = 'Dbm'; Descending = $true })
+        $labelOrder = @($bandAps | Sort-Object @{ Expression = { 2 * [int]($selB -ne '' -and $_.Bssid -eq $selB) + [int]($_.Bssid -eq $conn) }; Descending = $true }, @{ Expression = 'Dbm'; Descending = $true })
         foreach ($ap in $labelOrder) {
             $isConn = ($ap.Bssid -eq $conn)
+            $isSel = ($selB -ne '' -and $ap.Bssid -eq $selB)
+            $isDim = ($selB -ne '' -and -not $isSel)
             $dbm = [math]::Max($dbmFloor, [math]::Min($dbmCeil, [double]$ap.Dbm))
             $ytop = $bottom - (($dbm - $dbmFloor) / $span) * $ph
-            $font = $(if ($isConn) { $fn.Bold } else { $fn.Small })
+            $font = $(if ($isConn -or $isSel) { $fn.Bold } else { $fn.Small })
             $sz = $g.MeasureString($ap.Ssid, $font)
             $cf = $(if ($ap.Center) { [double]$ap.Center } else { [double]$ap.Freq })
             $xx = $ml + (($cf - $fmin) / $frng) * $pw
@@ -1583,9 +1620,11 @@ function Draw-Spectrum {
             foreach ($pr in $placed) { if ($pr.IntersectsWith($rect)) { $hit = $true; break } }
             if ($hit) { continue }
             $placed.Add($rect)
-            $g.DrawString($ap.Ssid, $font, $gd.Text, [single]$rx, [single]$ry)
+            $g.DrawString($ap.Ssid, $font, $(if ($isDim) { $gd.Muted } else { $gd.Text }), [single]$rx, [single]$ry)
         }
     }
+
+    $script:SpecTipAp = $tip   # remembered so a click can select this AP's table row
 
     # Hover readout for the AP under the cursor
     if ($tip -and $hov) {

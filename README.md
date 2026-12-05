@@ -50,6 +50,8 @@ Shows every access point your adapter can see, one chart each for 2.4, 5 and 6 G
 - Each AP is a trapezoid on its channel. Its width is the AP's real channel width (20/40/80/160 MHz) and its height is its signal strength. APs with the same SSID share a colour. Your connected AP is drawn thicker and marked ● in the table.
 - A colour strip under each chart shows channel utilization for that part of the band: green under 30%, amber 30–60%, red over 60%, grey when unknown.
 - Hover a shape for SSID, BSSID, channel, width, signal, utilization and client count.
+- Click a row in the table to highlight that AP on the charts: only that BSSID gets a white outline and its SSID label, and it is drawn on top. Every other AP dims. You can also click a shape on a chart to select its row. Click empty space to clear.
+- Drag the thin bar between the charts and the table to give either one more room.
 - The table lists every AP; click a column header to sort. Columns: SSID, BSSID, Band, Channel, Width, Signal, Signal %, Util %, Clients, Radio, Security.
 - The page refreshes every 5 seconds while it is open. **Scan now** asks the driver for a fresh scan (results appear a few seconds later).
 
