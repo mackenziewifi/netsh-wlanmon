@@ -1,0 +1,5 @@
+# WLANMon logs contain SSIDs, BSSIDs and MAC addresses - never commit them
+*.csv
+*.log
+WLANMonLog*
+settings.json
