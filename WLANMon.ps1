@@ -539,6 +539,7 @@ function Get-TargetStats {
 # Monitor state
 # --------------------------------------------------------------------------------------
 $script:Running = $false
+$script:FrozenAt = $null   # time the graphs froze at (set when Stop is pressed)
 $script:Rebuilding = $false
 $script:GraphDirty = $true
 $script:LastStatsAt = [datetime]::MinValue
@@ -702,10 +703,45 @@ function Get-LiveRssi {
     $null
 }
 
+# Live interface state straight from the WLAN service (wlan_intf_opcode_interface_state = 6).
+# Returns the wlan_interface_state number (1 = connected, 4 = disconnecting, 5 = disconnected, ...) or $null.
+function Get-LiveInterfaceState {
+    param([string]$GuidText)
+    if (-not $GuidText) { return $null }
+    $handle = [System.IntPtr]::Zero
+    [uint32]$ver = 0
+    try {
+        if ([WlanMon.Native]::WlanOpenHandle(2, [System.IntPtr]::Zero, [ref]$ver, [ref]$handle) -ne 0) { return $null }
+        try {
+            $guid = [System.Guid]::Parse($GuidText)
+            [uint32]$size = 0
+            $data = [System.IntPtr]::Zero
+            $rc = [WlanMon.Native]::WlanQueryInterface($handle, [ref]$guid, 6, [System.IntPtr]::Zero, [ref]$size, [ref]$data, [System.IntPtr]::Zero)
+            if ($rc -ne 0 -or $data -eq [System.IntPtr]::Zero) { return $null }
+            try {
+                if ($size -lt 4) { return $null }
+                return [int][System.Runtime.InteropServices.Marshal]::ReadInt32($data, 0)
+            } finally { [WlanMon.Native]::WlanFreeMemory($data) }
+        } finally { [void][WlanMon.Native]::WlanCloseHandle($handle, [System.IntPtr]::Zero) }
+    } catch { }
+    $null
+}
+
 # Replace the percentage-based dBm estimate in a WLAN state with the live RSSI when the driver provides it.
+# Also corrects Connected from the WLAN service's live state, so a disconnect shows up immediately even if
+# the netsh text still carries the last SSID/signal.
 function Set-LiveSignal {
     param($State)
     $State | Add-Member -NotePropertyName DbmReal -NotePropertyValue $false -Force
+    $ls = Get-LiveInterfaceState ($State.Guid.Trim('{', '}'))
+    if ($null -ne $ls) {
+        $State.Connected = ($ls -eq 1)
+        if (-not $State.Connected) {
+            $State.SignalPct = $null; $State.EstDbm = $null
+            $State.Ssid = ''; $State.Bssid = ''; $State.Channel = ''; $State.Band = ''; $State.RxMbps = $null; $State.TxMbps = $null
+            if ($State.State -ieq 'connected') { $State.State = 'disconnected' }
+        }
+    }
     if (-not $State.Connected) { return }
     $r = Get-LiveRssi ($State.Guid.Trim('{', '}'))
     if ($null -ne $r) { $State.EstDbm = $r; $State.DbmReal = $true }
@@ -2025,7 +2061,9 @@ function Switch-Monitor {
         Update-LogInfo
     } else {
         $script:Running = $false
+        $script:FrozenAt = [datetime]::Now   # freeze the graphs' time axis
         $script:WlanTimer.Stop(); $script:PingTimer.Stop()
+        $ui.Graph.Invalidate(); $ui.AirGraph.Invalidate()
         Close-Logs
         Update-LogInfo
         $ui.Start.Text = 'Start'; $ui.Start.BackColor = $C.Accent
@@ -2050,7 +2088,8 @@ function Draw-Graph {
     $pw = $w - $ml - $mr; $ph = $h - $mt - $mb
     if ($pw -lt 80 -or $ph -lt 60) { return }
 
-    $now = [datetime]::Now
+    # While stopped the time axis is frozen at the moment Stop was pressed, so the graph stays put
+    $now = $(if (-not $script:Running -and $script:FrozenAt) { $script:FrozenAt } else { [datetime]::Now })
     $win = [double]($cfg.WindowMinutes * 60)
     $t0 = $now.AddSeconds(-$win)
     $xs = $pw / $win
@@ -2224,7 +2263,7 @@ function Draw-Airtime {
     $pw = $w - $ml - $mr; $ph = $h - $mt - $mb
     if ($pw -lt 80 -or $ph -lt 60) { return }
 
-    $now = [datetime]::Now
+    $now = $(if (-not $script:Running -and $script:FrozenAt) { $script:FrozenAt } else { [datetime]::Now })
     $win = [double]($cfg.WindowMinutes * 60)
     $t0 = $now.AddSeconds(-$win)
     $xs = $pw / $win

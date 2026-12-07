@@ -34,7 +34,7 @@ The window has a header, a row of status cards, and six pages you switch between
 
 ### Header
 - **Wi-Fi adapter:** pick the adapter to watch if you have more than one.
-- **Stop / Start:** pauses or resumes WLAN polling, pinging and logging. Data already on the graph stays until you press **Clear data**.
+- **Stop / Start:** pauses or resumes WLAN polling, pinging and logging. When you press Stop, the Live graph and Airtime graph freeze as they are (the time axis stops moving too), so you can hover over and inspect them. Data already on the graph stays until you press **Clear data**. Pressing Start again resumes the graphs, with a gap for the time you were stopped.
 - **Log to CSV:** a quick switch for CSV logging, always visible. It is the same setting as the checkbox on the Settings page; the folder and file name prefix are still set there.
 - **Connection indicator:** ● Connected, ● Disconnected or ● No Wi-Fi adapter.
 - **Status text (top right):** progress and any problems, such as a failed ping or a log file that couldn't be opened. Errors show in red.
