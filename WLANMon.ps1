@@ -1148,7 +1148,7 @@ function Build-UI {
             }
         })
 
-    $stool = New-Ctl Panel @{ Dock = 'Top'; Height = 90; BackColor = $C.Panel }
+    $stool = New-Ctl Panel @{ Dock = 'Top'; Height = 66; BackColor = $C.Panel }
     $ui.SpecScan = New-FlatButton 'Scan now' 90
     $ui.SpecScan.Height = 26
     $ui.SpecScan.Location = New-Object System.Drawing.Point(10, 6)
@@ -1167,8 +1167,10 @@ function Build-UI {
     # Windows' own scan cache loses APs between scans (DFS 5 GHz channels especially), so ask for a scan every 10 s while this page is open
     $ui.ChkSpecAuto = New-Ctl CheckBox @{ Text = 'Auto-scan every 10 s while this page is open'; Checked = $false; ForeColor = $C.Text; AutoSize = $true; Cursor = 'Hand'; Location = (New-Object System.Drawing.Point(($bx + 20), 38)) }
     $stool.Controls.Add($ui.ChkSpecAuto)
-    $ui.SpecWarn = New-Lbl '⚠ Active scanning (Scan now or auto-scan) takes the radio off your channel for a moment, so you may see latency spikes or lost pings on the Live graph while a scan is running.' $script:Fonts.Small $C.Warn @{ Anchor = 'Top,Left,Right'; Location = (New-Object System.Drawing.Point(12, 66)); Size = (New-Object System.Drawing.Size(1100, 18)) }
-    $stool.Controls.Add($ui.SpecWarn)
+    # Warning strip: its own docked panel under the toolbar, so it never depends on pixel positions or display scaling
+    $ui.SpecWarn = New-Lbl '⚠ Active scanning (Scan now or auto-scan) takes the radio off your channel for a moment, so you may see latency spikes or lost pings on the Live graph while a scan is running.' $script:Fonts.Body $C.Warn @{ Dock = 'Fill'; AutoEllipsis = $false; TextAlign = 'MiddleLeft'; BackColor = $C.Panel }
+    $swarn = New-Ctl Panel @{ Dock = 'Top'; Height = 44; BackColor = $C.Panel; Padding = (New-Object System.Windows.Forms.Padding(12, 0, 12, 0)) }
+    $swarn.Controls.Add($ui.SpecWarn)
 
     $ui.SpecList = New-Ctl ListView @{ Dock = 'Bottom'; Height = 170 }
     Set-DarkListView $ui.SpecList
@@ -1199,7 +1201,7 @@ function Build-UI {
         })
     # Draggable divider between the charts and the table (added after the fill control, before the list it resizes)
     $specSplit = New-Ctl Splitter @{ Dock = 'Bottom'; Height = 6; BackColor = $C.Border; MinExtra = 150; MinSize = 60 }
-    $ui.Pages.Spectrum.Controls.AddRange(@($spec, $stool, $specSplit, $ui.SpecList))
+    $ui.Pages.Spectrum.Controls.AddRange(@($spec, $swarn, $stool, $specSplit, $ui.SpecList))
 
     # Airtime page: channel utilization and client count of the connected AP over time
     $air = New-Ctl Panel @{ Dock = 'Fill'; BackColor = $C.Bg }
