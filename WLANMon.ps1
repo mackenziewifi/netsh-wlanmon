@@ -574,6 +574,7 @@ $script:SpecCache = @{}
 $script:SpecSelected = ''        # BSSID selected in the table (highlighted on the charts)
 $script:SpecTipAp = $null        # AP under the mouse on the last paint (used for click-to-select)
 $script:SpecRebuilding = $false  # true while the table is being repopulated
+$script:SpecBandOn = @{ '2.4 GHz' = $true; '5 GHz' = $true; '6 GHz' = $true }   # which band charts are shown
 $script:SpecColKeys = @('Connected', 'Ssid', 'Bssid', 'BandNum', 'Channel', 'Width', 'Dbm', 'SignalPct', 'Util', 'Stations', 'Radio', 'Auth')
 $script:SpecColBase = @('●', 'SSID', 'BSSID', 'Band', 'Channel', 'Width', 'Signal (dBm)', 'Signal %', 'Util %', 'Clients', 'Radio', 'Security')
 
@@ -1097,13 +1098,22 @@ function Build-UI {
             }
         })
 
-    $stool = New-Ctl Panel @{ Dock = 'Top'; Height = 38; BackColor = $C.Panel }
+    $stool = New-Ctl Panel @{ Dock = 'Top'; Height = 66; BackColor = $C.Panel }
     $ui.SpecScan = New-FlatButton 'Scan now' 90
     $ui.SpecScan.Height = 26
     $ui.SpecScan.Location = New-Object System.Drawing.Point(10, 6)
     $ui.SpecInfo = New-Lbl '' $script:Fonts.Body $C.Muted @{ Location = (New-Object System.Drawing.Point(112, 10)); Size = (New-Object System.Drawing.Size(560, 20)) }
     $ui.SpecNote = New-Lbl 'Width, utilization and dBm come from AP beacons  ·  "–" = not advertised' $script:Fonts.Small $C.Muted @{ Anchor = 'Top,Right'; Location = (New-Object System.Drawing.Point(690, 11)); Size = (New-Object System.Drawing.Size(420, 18)); TextAlign = 'MiddleRight' }
     $stool.Controls.AddRange(@($ui.SpecScan, $ui.SpecInfo, $ui.SpecNote))
+    # Band toggles: untick a band to hide it so the remaining ones share (or fill) the chart area
+    $stool.Controls.Add((New-Lbl 'Show bands:' $script:Fonts.Body $C.Muted @{ Location = (New-Object System.Drawing.Point(12, 40)); Size = (New-Object System.Drawing.Size(86, 20)) }))
+    $bx = 100
+    foreach ($bn in '2.4 GHz', '5 GHz', '6 GHz') {
+        $cb = New-Ctl CheckBox @{ Text = $bn; Checked = [bool]$script:SpecBandOn[$bn]; ForeColor = $C.Text; AutoSize = $true; Cursor = 'Hand'; Tag = $bn; Location = (New-Object System.Drawing.Point($bx, 38)) }
+        $cb.Add_CheckedChanged({ param($s, $e) $script:SpecBandOn["$($s.Tag)"] = $s.Checked; $script:ui.SpecGraph.Invalidate() })
+        $stool.Controls.Add($cb)
+        $bx += 80
+    }
 
     $ui.SpecList = New-Ctl ListView @{ Dock = 'Bottom'; Height = 170 }
     Set-DarkListView $ui.SpecList
@@ -1733,7 +1743,11 @@ function Draw-Spectrum {
 
     $conn = ''
     if ($script:Wlan -and $script:Wlan.Connected) { $conn = "$($script:Wlan.Bssid)".ToLowerInvariant() }
-    $bands = $script:SpecBands
+    $bands = @($script:SpecBands | Where-Object { $script:SpecBandOn[$_.Name] })
+    if ($bands.Count -eq 0) {
+        $g.DrawString('All bands are hidden. Tick a band above to show it.', $fn.Body, $gd.Muted, [single]20, [single]20)
+        return
+    }
     $gap = 10 * $k
     $secH = ($h - $gap * ($bands.Count - 1)) / $bands.Count
     $ml = 44 * $k; $mr = 14 * $k
