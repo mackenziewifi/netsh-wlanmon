@@ -124,13 +124,11 @@ function Get-DefaultSettings {
         WindowMinutes    = 5
         ShowRssi         = $true
         AirScan          = $false
-        DnsTargetsAdded  = $true
+        DnsAuto          = $true
         WindowWidth    = 1100
         WindowHeight     = 760
         Targets          = @(
             @{ Name = 'Default gateway'; Host = 'gateway'; Enabled = $true },
-            @{ Name = 'DNS server 1'; Host = 'dns1'; Enabled = $true },
-            @{ Name = 'DNS server 2'; Host = 'dns2'; Enabled = $true },
             @{ Name = 'Google DNS'; Host = '8.8.8.8'; Enabled = $true }
         )
     }
@@ -140,7 +138,7 @@ function Test-PingHost {
     param([string]$HostName)
     if ([string]::IsNullOrWhiteSpace($HostName)) { return $false }
     $h = $HostName.Trim()
-    if ($h -ieq 'gateway' -or $h -ieq 'dns1' -or $h -ieq 'dns2') { return $true }
+    if ($h -ieq 'gateway' -or $h -ieq 'dns') { return $true }
     $ip = $null
     if ([System.Net.IPAddress]::TryParse($h, [ref]$ip)) {
         return ($h.Contains(':') -or ($h -split '\.').Count -eq 4)
@@ -188,20 +186,10 @@ function Import-Settings {
         if ($list.Count -gt 0) { $s.Targets = $list.ToArray() }
     }
 
-    # One-time migration: settings saved by an older version don't have the DNS server targets, so add
-    # dns1/dns2 after the gateway once. The flag is saved afterwards, so removing them later sticks.
-    if ($j.DnsTargetsAdded -ne $true) {
-        $list = New-Object System.Collections.Generic.List[object]
-        foreach ($t in $s.Targets) { $list.Add($t) }
-        $at = 0
-        for ($i = 0; $i -lt $list.Count; $i++) { if ($list[$i].Host -ieq 'gateway') { $at = $i + 1; break } }
-        foreach ($d in @(@('DNS server 1', 'dns1'), @('DNS server 2', 'dns2'))) {
-            $dupe = @($list | Where-Object { $_.Host -ieq $d[1] -or $_.Name -ieq $d[0] }).Count -gt 0
-            if (-not $dupe -and $list.Count -lt $script:MaxTargets) { $list.Insert($at, @{ Name = $d[0]; Host = $d[1]; Enabled = $true }); $at++ }
-        }
-        $s.Targets = $list.ToArray()
-    }
-    $s.DnsTargetsAdded = $true
+    # DNS servers are now added automatically (one target per server the adapter actually has), so drop the
+    # fixed 'dns1' / 'dns2' entries that earlier builds saved. DnsAuto defaults to on.
+    $s.Targets = @($s.Targets | Where-Object { $_.Host -notmatch '^(?i)dns[12]?$' })
+    $s.DnsAuto = $(if ($null -ne $j.DnsAuto) { [bool]$j.DnsAuto } else { $true })
     $s
 }
 
@@ -209,7 +197,7 @@ function Export-Settings {
     try {
         $out = [ordered]@{}
         foreach ($k in $script:S.Keys) { if ($k -ne 'Targets') { $out[$k] = $script:S[$k] } }
-        $out['Targets'] = @($script:Targets | ForEach-Object { [ordered]@{ Name = $_.Name; Host = $_.Host; Enabled = [bool]$_.Enabled } })
+        $out['Targets'] = @($script:Targets | Where-Object { -not $_.Auto } | ForEach-Object { [ordered]@{ Name = $_.Name; Host = $_.Host; Enabled = [bool]$_.Enabled } })
         $dir = Split-Path -Parent $script:SettingsPath
         if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
         $out | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:SettingsPath -Encoding UTF8
@@ -388,24 +376,16 @@ function Get-IpInfo {
     $info
 }
 
-# Resolve the special hosts 'gateway', 'dns1', 'dns2' to the Wi-Fi adapter's current addresses.
-# Returns the host unchanged if it is not a keyword, or $null when the keyword has no address right now.
+# Resolve the special host 'gateway' to the Wi-Fi adapter's current default gateway.
+# Returns the host unchanged if it is not a keyword, or $null when there is no gateway right now.
 function Resolve-PingHost {
     param([string]$HostName)
-    switch -regex ($HostName) {
-        '^(?i)gateway$' { return (Get-GatewayAddress $script:CurrentGuid) }
-        '^(?i)dns([12])$' {
-            $i = [int]$Matches[1] - 1
-            $ip = Get-IpInfo $script:CurrentGuid
-            if ($ip -and $ip.DnsList -and @($ip.DnsList).Count -gt $i) { return @($ip.DnsList)[$i] }
-            return $null
-        }
-        default { return $HostName }
-    }
+    if ($HostName -ieq 'gateway') { return (Get-GatewayAddress $script:CurrentGuid) }
+    $HostName
 }
 
 function New-Target {
-    param([string]$Name, [string]$HostName, [bool]$Enabled = $true)
+    param([string]$Name, [string]$HostName, [bool]$Enabled = $true, [switch]$Auto)
     $used = @($script:Targets | ForEach-Object { $_.ColorHex })
     $hex = $script:Palette | Where-Object { $used -notcontains $_ } | Select-Object -First 1
     if (-not $hex) { $hex = $script:Palette[$script:Targets.Count % $script:Palette.Count] }
@@ -415,6 +395,7 @@ function New-Target {
         Name     = $Name
         Host     = $HostName
         Enabled  = $Enabled
+        Auto     = [bool]$Auto
         ColorHex = $hex
         Color    = (Get-Color $hex)
         Pen      = $pen
@@ -439,13 +420,42 @@ function Add-PingTarget {
     # Returns $null on success or an error message.
     param([string]$Name, [string]$HostName)
     $Name = $Name.Trim(); $HostName = $HostName.Trim()
-    if (-not (Test-PingHost $HostName)) { return 'Enter a valid IPv4/IPv6 address or host name (or "gateway", "dns1", "dns2").' }
+    if (-not (Test-PingHost $HostName)) { return 'Enter a valid IPv4/IPv6 address or host name (or "gateway" or "dns").' }
+    if ($HostName -ieq 'dns') {   # turn automatic DNS-server targets back on
+        $script:S.DnsAuto = $true
+        [void](Sync-DnsTargets)
+        return $null
+    }
     if (-not $Name) { $Name = $HostName }
     if ($script:Targets.Count -ge $script:MaxTargets) { return "Maximum of $($script:MaxTargets) targets reached." }
     if (@($script:Targets | Where-Object { $_.Host -ieq $HostName }).Count -gt 0) { return 'That host is already in the list.' }
     if (@($script:Targets | Where-Object { $_.Name -ieq $Name }).Count -gt 0) { return 'That name is already used; pick a unique name.' }
     $script:Targets.Add((New-Target -Name $Name -HostName $HostName))
     $null
+}
+
+# Keep one automatic ping target per DNS server the Wi-Fi adapter actually has (so a single-DNS
+# network gets one target, not a failing second one). Servers that disappear (e.g. after a DHCP change
+# or roam) have their target removed; new ones get a target. Returns $true if the target list changed.
+function Sync-DnsTargets {
+    $auto = @($script:Targets | Where-Object { $_.Auto })
+    $want = @()
+    if ($script:S.DnsAuto) {
+        $ip = Get-IpInfo $script:CurrentGuid
+        if (-not $ip -or -not $ip.Ip) { return $false }   # not connected / no address yet: leave things as they are
+        $want = @($ip.DnsList | Where-Object { $_ } | Select-Object -First 4)
+    }
+    $changed = $false
+    foreach ($t in $auto) {
+        if ($want -notcontains $t.Host) { Remove-TargetObject $t; $changed = $true }
+    }
+    foreach ($addr in $want) {
+        if (@($script:Targets | Where-Object { $_.Host -ieq $addr }).Count -gt 0) { continue }   # already pinged (e.g. typed in by hand)
+        if ($script:Targets.Count -ge $script:MaxTargets) { break }
+        $script:Targets.Add((New-Target -Name "DNS $addr" -HostName $addr -Auto))
+        $changed = $true
+    }
+    $changed
 }
 
 function Add-PingSample {
@@ -486,7 +496,7 @@ function Invoke-PingTick {
         if (-not $t.Pending -and $t.Enabled -and ($now - $t.LastSent).TotalMilliseconds -ge $interval) {
             $t.LastSent = $now
             $target = Resolve-PingHost $t.Host
-            if (-not $target) { Add-PingSample $t $now $null $(if ($t.Host -ieq 'gateway') { 'No gateway' } else { 'No DNS server' }); continue }
+            if (-not $target) { Add-PingSample $t $now $null $(if ($t.Host -ieq 'gateway') { 'No gateway' } else { 'No address' }); continue }
             try {
                 $t.SentAt = $now
                 $buf = New-Object byte[] $script:S.PingSize
@@ -1195,7 +1205,7 @@ function Build-UI {
     Set-DarkInput $ui.AddName; Set-DarkInput $ui.AddHost
     $ui.AddBtn = New-FlatButton 'Add' 70 $true; $ui.AddBtn.Location = New-Object System.Drawing.Point(402, 29)
     $ui.RemBtn = New-FlatButton 'Remove selected' 130; $ui.RemBtn.Location = New-Object System.Drawing.Point(482, 29)
-    $ui.AddMsg = New-Lbl 'Name (optional)   ·   IP or host name   ·   use "gateway", "dns1" or "dns2" for the adapter''s gateway / DNS servers' $script:Fonts.Small $C.Muted @{ Location = (New-Object System.Drawing.Point(12, 60)); Size = (New-Object System.Drawing.Size(700, 18)) }
+    $ui.AddMsg = New-Lbl 'Name (optional)   ·   IP or host name   ·   use "gateway" for the default gateway; "dns" turns automatic DNS-server targets back on' $script:Fonts.Small $C.Muted @{ Location = (New-Object System.Drawing.Point(12, 60)); Size = (New-Object System.Drawing.Size(700, 18)) }
     $ttool.Controls.AddRange(@($ui.AddName, $ui.AddHost, $ui.AddBtn, $ui.RemBtn, $ui.AddMsg))
     $numSpec = @(
         @('Interval (ms)', 'NumInterval', 200, 60000, 'PingIntervalMs', 12),
@@ -1230,8 +1240,16 @@ function Build-UI {
     $ui.AddName.Add_KeyDown({ param($s, $e) if ($e.KeyCode -eq 'Return') { $e.SuppressKeyPress = $true; $script:ui.AddHost.Focus() } })
     $ui.RemBtn.Add_Click({
             $sel = @($script:ui.TargetList.SelectedItems | ForEach-Object { $_.Tag })
-            foreach ($t in $sel) { Remove-TargetObject $t }
-            Update-TargetList -Rebuild; Export-Settings; $script:ui.Graph.Invalidate()
+            $hadAuto = $false
+            foreach ($t in $sel) { if ($t.Auto) { $hadAuto = $true }; Remove-TargetObject $t }
+            if ($hadAuto) {
+                # Removing an automatic DNS target turns the automatic DNS targets off (type "dns" + Add to get them back)
+                $script:S.DnsAuto = $false
+                [void](Sync-DnsTargets)
+                $script:ui.AddMsg.ForeColor = $script:C.Warn
+                $script:ui.AddMsg.Text = 'Automatic DNS targets turned off. Type dns in the Host box and press Add to turn them back on.'
+            }
+            Update-TargetList -Rebuild; $script:ui.Stats.Items.Clear(); Export-Settings; $script:ui.Graph.Invalidate()
         })
     $ui.TargetList.Add_ItemChecked({
             param($s, $e)
@@ -1507,6 +1525,9 @@ function Update-WlanCore {
     Set-LiveSignal $st
     $script:Wlan = $st
     $script:CurrentGuid = $st.Guid.Trim('{', '}')
+
+    # One ping target per DNS server the adapter has right now
+    if (Sync-DnsTargets) { Update-TargetList -Rebuild; $ui.Stats.Items.Clear(); $script:GraphDirty = $true }
 
     if ($st.Connected) {
         Set-Pill '● Connected' $C.Good
@@ -2330,6 +2351,7 @@ function Update-WlanHeadless {
     Set-LiveSignal $st
     $script:Wlan = $st
     $script:CurrentGuid = $st.Guid.Trim('{', '}')
+    if (Sync-DnsTargets) { Set-StatusText ("Ping targets: " + ((@($script:Targets | Where-Object { $_.Enabled } | ForEach-Object { "$($_.Name)" })) -join ', ')) }
 
     if ($st.Connected -and $st.Bssid) {
         if ($script:LastBssid -and ($script:LastBssid -ine $st.Bssid)) {
@@ -2359,13 +2381,15 @@ function Start-Headless {
     $script:LogRows = 0
     $started = [datetime]::Now
     $end = $(if ($Minutes -gt 0) { $started.AddMinutes($Minutes) } else { [datetime]::MaxValue })
+    # Read the adapter once up front so the automatic DNS targets exist before we print the target list
+    try { Update-WlanHeadless -IfName $IfName } catch { Set-StatusText "WLAN update error: $($_.Exception.Message)" $true }
     Write-Host "WLANMon $($script:AppVersion) running headless. Press Ctrl+C to stop$(if ($Minutes -gt 0) { " (or wait $Minutes min)" })."
     Write-Host "  WLAN log:    $($script:WlanLogPath)"
     Write-Host "  Ping log:    $($script:PingLogPath)"
     Write-Host "  Airtime log: $($script:AirLogPath)"
     Write-Host "  Targets:     $((@($script:Targets | Where-Object { $_.Enabled } | ForEach-Object { $_.Name })) -join ', ')"
 
-    $nextWlan = [datetime]::MinValue
+    $nextWlan = [datetime]::Now.AddSeconds(1)
     $nextSummary = $started.AddSeconds(60)
     try {
         while ([datetime]::Now -lt $end) {

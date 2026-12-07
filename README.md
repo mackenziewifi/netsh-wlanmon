@@ -74,10 +74,12 @@ Graphs the **channel utilization** (left axis, %) and **connected client count**
 Every time your BSSID changes it records the time, the old and new BSSID, the channel, your signal before and after, and how long you were disconnected. Select rows and use **Copy selected**, or **Export CSV…** to save the list.
 
 ### Ping targets
-- Four targets are set up by default on a fresh install: your Wi-Fi adapter's default gateway (`gateway`), its first and second DNS servers (`dns1`, `dns2`), and `8.8.8.8`. The `gateway`, `dns1` and `dns2` keywords follow the adapter: the address is looked up again on every ping (cached for 5 seconds), so they pick up DHCP changes and roams to a network with different addresses. The Ping targets table shows the address currently in use, for example `dns1 (10.1.1.10)`. If the adapter has no second DNS server, that row shows "No DNS server".
-- A line on the graph keeps going when its address changes, with no marker, so check the table if latency suddenly jumps. The ping log's Host column holds the keyword (`dns1`), not the address. Targets you type as a literal address (such as `8.8.8.8`) never change.
+- Two fixed targets are set up on a fresh install: your Wi-Fi adapter's default gateway (`gateway`) and `8.8.8.8`. On top of that, **one target is added automatically for each DNS server the adapter actually has**, named `DNS <address>`. A network with one DNS server gets one target, with no failing second row.
+- The `gateway` keyword and the automatic DNS targets follow the adapter. The gateway is looked up again on every ping, and the DNS targets are re-checked about once a second. After a DHCP change or a roam to a network with different servers, targets for servers that went away are removed and new ones appear, so the graph history of a removed DNS target is dropped.
+- Automatic DNS targets are not saved with your list (they are rebuilt from the adapter each time). You can untick one to pause it. **Removing** one turns the automatic DNS targets off; type `dns` in the host box and press **Add** to turn them back on. If the same address is already in your list (for example you typed `1.1.1.1` and it is also your DNS server), it is not added twice.
+- Your own targets are saved and restored. Older saved lists that contain the fixed `dns1` or `dns2` entries from an earlier build have those entries dropped, because the automatic DNS targets replace them.
 - Your target list is saved. If you ran an earlier version, `DNS server 1` and `DNS server 2` are added to your list once, right after the gateway. If you remove them, they stay removed.
-- To add one, type an optional name and an IP address or host name, then press **Add** (or Enter). Use `gateway`, `dns1` or `dns2` for the adapter's addresses. You can add up to 16.
+- To add one, type an optional name and an IP address or host name, then press **Add** (or Enter). Use `gateway` for the adapter's default gateway. You can add up to 16.
 - Untick a target to pause it, or select it and press **Remove selected**.
 - **Interval**, **Timeout**, **Packet size** and **Latency limit** apply to all targets and take effect immediately.
 
