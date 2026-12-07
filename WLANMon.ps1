@@ -115,7 +115,7 @@ function Get-DefaultSettings {
         SignalThreshold  = -65
         RateThreshold    = 24
         LatencyThreshold = 100
-        LogEnabled       = $false
+        LogEnabled       = $true
         LogFolder        = (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'WLANMon')
         LogName          = 'WLANMonLog'
         PingIntervalMs   = 1000
@@ -1199,13 +1199,19 @@ function Build-UI {
         param($text, $x, $y)
         $ttool.Controls.Add((New-Lbl $text $script:Fonts.Body $script:C.Muted @{ Location = (New-Object System.Drawing.Point($x, $y)); Size = (New-Object System.Drawing.Size(120, 20)) }))
     }
-    & $mk 'Add target' 12 10
+    & $mk 'Name (optional)' 12 10
+    & $mk 'Host / IP' 192 10
     $ui.AddName = New-Ctl TextBox @{ Location = (New-Object System.Drawing.Point(12, 32)); Width = 170 }
     $ui.AddHost = New-Ctl TextBox @{ Location = (New-Object System.Drawing.Point(192, 32)); Width = 200 }
     Set-DarkInput $ui.AddName; Set-DarkInput $ui.AddHost
+    # Hover helpers for each field
+    $addTip = New-Object System.Windows.Forms.ToolTip
+    $addTip.AutoPopDelay = 15000; $addTip.InitialDelay = 300
+    $addTip.SetToolTip($ui.AddName, "Friendly label shown on the graph and in the logs, e.g. 'Cloudflare' or 'Core switch'.`nLeave blank to use the host/IP as the name. Must be unique.")
+    $addTip.SetToolTip($ui.AddHost, "What to ping: an IPv4/IPv6 address (1.1.1.1), a host name (www.microsoft.com),`n'gateway' for the current default gateway, or 'dns' to turn the automatic DNS-server targets back on.")
     $ui.AddBtn = New-FlatButton 'Add' 70 $true; $ui.AddBtn.Location = New-Object System.Drawing.Point(402, 29)
     $ui.RemBtn = New-FlatButton 'Remove selected' 130; $ui.RemBtn.Location = New-Object System.Drawing.Point(482, 29)
-    $ui.AddMsg = New-Lbl 'Name (optional)   ·   IP or host name   ·   use "gateway" for the default gateway; "dns" turns automatic DNS-server targets back on' $script:Fonts.Small $C.Muted @{ Location = (New-Object System.Drawing.Point(12, 60)); Size = (New-Object System.Drawing.Size(700, 18)) }
+    $ui.AddMsg = New-Lbl 'Examples:  Cloudflare / 1.1.1.1   ·   (blank) / www.microsoft.com   ·   Gateway / gateway   ·   "dns" re-enables automatic DNS targets.  Hover a box for details.' $script:Fonts.Small $C.Muted @{ Location = (New-Object System.Drawing.Point(12, 60)); Size = (New-Object System.Drawing.Size(700, 18)) }
     $ttool.Controls.AddRange(@($ui.AddName, $ui.AddHost, $ui.AddBtn, $ui.RemBtn, $ui.AddMsg))
     $numSpec = @(
         @('Interval (ms)', 'NumInterval', 200, 60000, 'PingIntervalMs', 12),

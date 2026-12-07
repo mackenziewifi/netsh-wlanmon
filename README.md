@@ -24,7 +24,7 @@ This is an improved version of [mackenziewifi/netsh-wlanmon](https://github.com/
    `-ExecutionPolicy Bypass` applies to that one process only, so you don't need to change the machine's policy.
 3. The window opens and **monitoring starts automatically**. Within a few seconds you should see the status cards fill in and the ping graph start drawing.
 
-Logging to CSV is **off by default**. To record data, go to **Settings** and tick the logging checkbox (see [Settings](#settings)).
+Logging to CSV is **on by default**, so files are written to `Documents\WLANMon` as soon as monitoring starts. The logs contain SSIDs, BSSIDs and MAC addresses, so treat them as internal data. To turn logging off, untick **Log to CSV** in the header or the logging checkbox in **Settings** (see [Settings](#settings)).
 
 To quit, close the window, or press **Ctrl+C in the PowerShell console**. Both save your settings and close any open log files cleanly.
 
@@ -79,13 +79,13 @@ Every time your BSSID changes it records the time, the old and new BSSID, the ch
 - Automatic DNS targets are not saved with your list (they are rebuilt from the adapter each time). You can untick one to pause it. **Removing** one turns the automatic DNS targets off; type `dns` in the host box and press **Add** to turn them back on. If the same address is already in your list (for example you typed `1.1.1.1` and it is also your DNS server), it is not added twice.
 - Your own targets are saved and restored. Older saved lists that contain the fixed `dns1` or `dns2` entries from an earlier build have those entries dropped, because the automatic DNS targets replace them.
 - Your target list is saved. If you ran an earlier version, `DNS server 1` and `DNS server 2` are added to your list once, right after the gateway. If you remove them, they stay removed.
-- To add one, type an optional name and an IP address or host name, then press **Add** (or Enter). Use `gateway` for the adapter's default gateway. You can add up to 16.
+- To add one, fill in **Name (optional)** and **Host / IP**, then press **Add** (or Enter). The name is a friendly label for the graph and logs; if you leave it blank the host is used. The host can be an IPv4/IPv6 address, a host name, `gateway` for the adapter's default gateway, or `dns` to turn the automatic DNS targets back on. Hover either box for a description; an examples line sits under the boxes. You can add up to 16.
 - Untick a target to pause it, or select it and press **Remove selected**.
 - **Interval**, **Timeout**, **Packet size** and **Latency limit** apply to all targets and take effect immediately.
 
 ### Settings
 - **Minimum signal (dBm)** and **Minimum data rate (Mbps):** the thresholds that turn the cards red. They apply immediately. The minimum signal is also drawn on the live graph as a dashed red line on the right (dBm) axis.
-- **Logging:** off by default. Tick the box to write CSV files while monitoring is running, choose the folder and a file name prefix, and use **Open log folder** to find them. By default logs go to `Documents\WLANMon`. A line under the buttons shows whether logging is active, how many rows have been written and the two file paths.
+- **Logging:** on by default. Untick the box to stop writing CSV files; while it is ticked, files are written while monitoring is running, choose the folder and a file name prefix, and use **Open log folder** to find them. By default logs go to `Documents\WLANMon`. A line under the buttons shows whether logging is active, how many rows have been written and the two file paths.
   - `<prefix>-<timestamp>.csv` holds one WLAN row per second.
   - `<prefix>-ping-<timestamp>.csv` holds one row per ping result.
   - `<prefix>-airtime-<timestamp>.csv` holds one row every 5 seconds for the connected AP: time, SSID, BSSID, band, channel, channel utilization %, client count and RSSI. Blank means the AP does not advertise it.
