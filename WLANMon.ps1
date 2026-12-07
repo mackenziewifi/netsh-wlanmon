@@ -575,6 +575,7 @@ $script:SpecCache = @{}
 $script:SpecSelected = ''        # BSSID selected in the table (highlighted on the charts)
 $script:SpecTipAp = $null        # AP under the mouse on the last paint (used for click-to-select)
 $script:SpecRebuilding = $false  # true while the table is being repopulated
+$script:SpecBurst = 0   # extra quick refreshes left after pressing Scan now
 $script:SpecBandOn = @{ '2.4 GHz' = $true; '5 GHz' = $true; '6 GHz' = $true }   # which band charts are shown
 $script:SpecColKeys = @('Connected', 'Ssid', 'Bssid', 'BandNum', 'Channel', 'Width', 'Dbm', 'SignalPct', 'Util', 'Stations', 'Radio', 'Auth')
 $script:SpecColBase = @('●', 'SSID', 'BSSID', 'Band', 'Channel', 'Width', 'Signal (dBm)', 'Signal %', 'Util %', 'Clients', 'Radio', 'Security')
@@ -842,6 +843,16 @@ function Get-BssEnrichment {
                     if ($ieSize -gt 0) { $mar::Copy([System.IntPtr]($eb + $ieOff), $ie, 0, $ieSize) }
                     $info = Get-IeInfo $ie $freq
                     if ($rssi -lt 0 -and $rssi -gt -120) { $info.Rssi = $rssi }
+                    # SSID (length + up to 32 bytes at offset 0) and link quality (0-100) let us list APs that netsh left out
+                    $sl = $mar::ReadInt32($ep, 0)
+                    $ssidTxt = ''
+                    if ($sl -gt 0 -and $sl -le 32) {
+                        $sb = New-Object byte[] $sl
+                        for ($j = 0; $j -lt $sl; $j++) { $sb[$j] = $mar::ReadByte($ep, 4 + $j) }
+                        $ssidTxt = [System.Text.Encoding]::UTF8.GetString($sb)
+                    }
+                    $info | Add-Member -NotePropertyName Ssid -NotePropertyValue $ssidTxt -Force
+                    $info | Add-Member -NotePropertyName Quality -NotePropertyValue ([int]$mar::ReadInt32($ep, 60)) -Force
                     $map[$bssid] = $info
                 }
             } finally { [WlanMon.Native]::WlanFreeMemory($listPtr) }
@@ -1172,7 +1183,11 @@ function Build-UI {
     $ui.SpecScan.Add_Click({
             $m = Invoke-WlanScan
             if ($m) { Set-SpecInfo $m $true }
-            else { Set-SpecInfo 'Scan requested - results update in a few seconds…' $false; $script:SpectrumNext = [datetime]::Now.AddSeconds(3) }
+            else {
+                Set-SpecInfo 'Scan requested - the list refreshes a few times over the next ~12 seconds…' $false
+                $script:SpecBurst = 3   # re-read the list at 4 s intervals while Windows finishes scanning
+                $script:SpectrumNext = [datetime]::Now.AddSeconds(4)
+            }
         })
     # Draggable divider between the charts and the table (added after the fill control, before the list it resizes)
     $specSplit = New-Ctl Splitter @{ Dock = 'Bottom'; Height = 6; BackColor = $C.Border; MinExtra = 150; MinSize = 60 }
@@ -1659,7 +1674,8 @@ function Set-SpecInfo {
 }
 
 function Update-Spectrum {
-    $script:SpectrumNext = [datetime]::Now.AddSeconds(5)
+    if ($script:SpecBurst -gt 0) { $script:SpecBurst--; $script:SpectrumNext = [datetime]::Now.AddSeconds(4) }
+    else { $script:SpectrumNext = [datetime]::Now.AddSeconds(5) }
     $list = $null
     $msg = ''
     try {
@@ -1678,10 +1694,11 @@ function Update-Spectrum {
 
     # Enrich with real channel width / centre / utilization / RSSI from the driver's BSS list
     $enrichMsg = ''
-    if ($list.Count -gt 0) {
+    $enrichNote = ''
+    if ($script:CurrentGuid) {   # also runs when netsh returned nothing: the driver list may still have APs
         try {
             $en = Get-BssEnrichment
-            $enrichMsg = $en.Error
+            $enrichMsg = $(if ($list.Count -gt 0) { $en.Error } else { '' })
             foreach ($ap in $list) {
                 $inf = $en.Map[$ap.Bssid]
                 if (-not $inf) { continue }
@@ -1700,6 +1717,41 @@ function Update-Spectrum {
                 if ($null -ne $inf.Stations) { $ap.Stations = $inf.Stations }
                 if ($null -ne $inf.Rssi) { $ap.Dbm = $inf.Rssi }
             }
+            # Add APs the driver knows about but netsh left out of its list
+            $have = @{}
+            foreach ($ap in $list) { $have[$ap.Bssid] = $true }
+            $added = 0
+            foreach ($kv in $en.Map.GetEnumerator()) {
+                if ($have.ContainsKey($kv.Key)) { continue }
+                $inf = $kv.Value
+                if (-not ($inf.Primary -gt 1000)) { continue }
+                $f = [double]$inf.Primary
+                if ($f -ge 5925) { $bn = 6.0; $ch = [int][math]::Round(($f - 5950.0) / 5) }
+                elseif ($f -ge 4900) { $bn = 5.0; $ch = [int][math]::Round(($f - 5000.0) / 5) }
+                elseif ($f -eq 2484) { $bn = 2.4; $ch = 14 }
+                else { $bn = 2.4; $ch = [int][math]::Round(($f - 2407.0) / 5) }
+                $q = [int]$inf.Quality
+                $dbm = $(if ($null -ne $inf.Rssi) { [int]$inf.Rssi } else { [int][math]::Round($q / 2 - 100) })
+                $list.Add([pscustomobject]@{
+                        Ssid      = $(if ($inf.Ssid) { $inf.Ssid } else { '(hidden)' })
+                        Bssid     = $kv.Key
+                        Auth      = ''
+                        Enc       = ''
+                        Radio     = ''
+                        BandNum   = $bn
+                        BandText  = ($bn.ToString('0.#', $script:Inv) + ' GHz')
+                        Channel   = $ch
+                        SignalPct = $q
+                        Dbm       = $dbm
+                        Freq      = $f
+                        Center    = $(if ($inf.Center -gt 1000) { $inf.Center } else { $null })
+                        Width     = $inf.Width
+                        Util      = $inf.Util
+                        Stations  = $inf.Stations
+                    })
+                $added++
+            }
+            if ($added -gt 0) { $enrichNote = "  ·  +$added from driver list" }
         } catch { $enrichMsg = $_.Exception.Message }
     }
     if ($list.Count -gt 0) {
@@ -1707,7 +1759,7 @@ function Update-Spectrum {
         $n24 = @($list | Where-Object { $_.BandNum -eq 2.4 }).Count
         $n5 = @($list | Where-Object { $_.BandNum -eq 5.0 }).Count
         $n6 = @($list | Where-Object { $_.BandNum -eq 6.0 }).Count
-        $suffix = ''
+        $suffix = $enrichNote
         if ($enrichMsg) { $suffix = "  ·  width/utilization unavailable ($enrichMsg)" }
         Set-SpecInfo (("Updated {0:HH:mm:ss} UTC  ·  {1} APs  (2.4 GHz: {2}  ·  5 GHz: {3}  ·  6 GHz: {4})" -f $script:SpectrumAt.ToUniversalTime(), $list.Count, $n24, $n5, $n6) + $suffix) ($enrichMsg -ne '')
     } else {

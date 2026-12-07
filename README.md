@@ -61,7 +61,7 @@ Shows every access point your adapter can see, one chart each for 2.4, 5 and 6 G
 - Click a row in the table to highlight that AP on the charts: only that BSSID gets a white outline and its SSID label, and it is drawn on top. Every other AP dims. You can also click a shape on a chart to select its row. Click empty space to clear.
 - Drag the thin bar between the charts and the table to give either one more room.
 - The table lists every AP; click a column header to sort. Columns: SSID, BSSID, Band, Channel, Width, Signal, Signal %, Util %, Clients, Radio, Security.
-- The page refreshes every 5 seconds while it is open. **Scan now** asks the driver for a fresh scan (results appear a few seconds later).
+- The page refreshes every 5 seconds while it is open. **Scan now** asks the driver for a fresh scan (the list is re-read three times at 4-second intervals, so new results appear within about 12 seconds). The list combines two sources: the `netsh` scan list and the driver's own BSS list. An AP that only the driver reports is still shown, with its security column blank, and the info line says how many were added ("+N from driver list"). Some APs can be missing from a normal scan, especially weak ones and DFS or 6 GHz channels. Pressing **Scan now** a couple of times usually finds them.
 
 ### Airtime
 Graphs the **channel utilization** (left axis, %) and **connected client count** (right axis) of the access point you are connected to, over the same 1/5/15/30 minute window as the live graph. It samples every 5 seconds while monitoring is running, whichever page is showing.
