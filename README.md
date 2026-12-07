@@ -24,20 +24,27 @@ This is an improved version of [mackenziewifi/netsh-wlanmon](https://github.com/
    `-ExecutionPolicy Bypass` applies to that one process only, so you don't need to change the machine's policy.
 3. The window opens and **monitoring starts automatically**. Within a few seconds you should see the status cards fill in and the ping graph start drawing.
 
+Logging to CSV is **off by default**. To record data, go to **Settings** and tick the logging checkbox (see [Settings](#settings)).
+
 To quit, close the window, or press **Ctrl+C in the PowerShell console**. Both save your settings and close any open log files cleanly.
 
 ## Using it
 
-The window has a header, a row of status cards, and four pages you switch between with the buttons under the cards.
+The window has a header, a row of status cards, and six pages you switch between with the buttons under the cards.
 
 ### Header
 - **Wi-Fi adapter:** pick the adapter to watch if you have more than one.
 - **Stop / Start:** pauses or resumes WLAN polling, pinging and logging. Data already on the graph stays until you press **Clear data**.
+- **Log to CSV:** a quick switch for CSV logging, always visible. It is the same setting as the checkbox on the Settings page; the folder and file name prefix are still set there.
 - **Connection indicator:** ● Connected, ● Disconnected or ● No Wi-Fi adapter.
 - **Status text (top right):** progress and any problems, such as a failed ping or a log file that couldn't be opened. Errors show in red.
 
 ### Status cards
-Network (SSID and BSSID), Signal (estimated dBm and %), Channel (with band and radio type), TX rate, RX rate and Security. Signal and rates turn red, with a text note, when they fall below the thresholds in Settings.
+The top row shows Network (SSID and BSSID), Signal (live dBm from the driver, and %), Channel (with band and radio type), TX rate, RX rate and Security. Signal and rates turn red, with a text note, when they fall below the thresholds in Settings.
+
+A slim second row shows the **Wi-Fi adapter** (driver description, interface name and MAC address) and **IP · GW · DNS** (the adapter's IPv4 address with prefix length, default gateway and DNS servers). These stay filled in when disconnected if the adapter still has an address.
+
+**Hover over any card** to see its full, untruncated details in a pop-up. This is useful when a narrow window cuts the text off with "…". The adapter and IP cards also show the GUID and subnet mask there.
 
 ### Live graph
 - One coloured line per ping target (latency, left axis). Red triangles and red vertical lines mark lost pings. A dashed amber line marks your latency limit.
@@ -55,12 +62,22 @@ Shows every access point your adapter can see, one chart each for 2.4, 5 and 6 G
 - The table lists every AP; click a column header to sort. Columns: SSID, BSSID, Band, Channel, Width, Signal, Signal %, Util %, Clients, Radio, Security.
 - The page refreshes every 5 seconds while it is open. **Scan now** asks the driver for a fresh scan (results appear a few seconds later).
 
+### Airtime
+Graphs the **channel utilization** (left axis, %) and **connected client count** (right axis) of the access point you are connected to, over the same 1/5/15/30 minute window as the live graph. It samples every 5 seconds while monitoring is running, whichever page is showing.
+- The header shows the AP's SSID, BSSID and channel with the latest values. A purple dashed line marks where your BSSID changed (a roam). Hover the graph for the exact values at that moment.
+- These numbers come from the AP's own beacons (the BSS Load element), so they only appear if the AP advertises them. If it doesn't, the page says so.
+- Windows only updates this data when it rescans, which can be a minute or more when you are connected, so the lines may be flat for a while. Tick **Ask Windows for a fresh scan every 30 s** to request scans more often. Windows may throttle them, and some drivers briefly pause traffic during a scan, so it is off by default.
+- **Clear data** (here or on the Live graph page) empties the history.
+- With logging on, every sample is also written to the airtime CSV (see [Settings](#settings)).
+
 ### Roaming log
 Every time your BSSID changes it records the time, the old and new BSSID, the channel, your signal before and after, and how long you were disconnected. Select rows and use **Copy selected**, or **Export CSV…** to save the list.
 
 ### Ping targets
-- Two targets are set up by default: your Wi-Fi adapter's default gateway (`gateway`) and `8.8.8.8`.
-- To add one, type an optional name and an IP address or host name, then press **Add** (or Enter). Use the host `gateway` for the default gateway. You can add up to 16.
+- Four targets are set up by default on a fresh install: your Wi-Fi adapter's default gateway (`gateway`), its first and second DNS servers (`dns1`, `dns2`), and `8.8.8.8`. The `gateway`, `dns1` and `dns2` keywords follow the adapter: the address is looked up again on every ping (cached for 5 seconds), so they pick up DHCP changes and roams to a network with different addresses. The Ping targets table shows the address currently in use, for example `dns1 (10.1.1.10)`. If the adapter has no second DNS server, that row shows "No DNS server".
+- A line on the graph keeps going when its address changes, with no marker, so check the table if latency suddenly jumps. The ping log's Host column holds the keyword (`dns1`), not the address. Targets you type as a literal address (such as `8.8.8.8`) never change.
+- Your target list is saved. If you ran an earlier version, `DNS server 1` and `DNS server 2` are added to your list once, right after the gateway. If you remove them, they stay removed.
+- To add one, type an optional name and an IP address or host name, then press **Add** (or Enter). Use `gateway`, `dns1` or `dns2` for the adapter's addresses. You can add up to 16.
 - Untick a target to pause it, or select it and press **Remove selected**.
 - **Interval**, **Timeout**, **Packet size** and **Latency limit** apply to all targets and take effect immediately.
 
@@ -69,9 +86,35 @@ Every time your BSSID changes it records the time, the old and new BSSID, the ch
 - **Logging:** off by default. Tick the box to write CSV files while monitoring is running, choose the folder and a file name prefix, and use **Open log folder** to find them. By default logs go to `Documents\WLANMon`. A line under the buttons shows whether logging is active, how many rows have been written and the two file paths.
   - `<prefix>-<timestamp>.csv` holds one WLAN row per second.
   - `<prefix>-ping-<timestamp>.csv` holds one row per ping result.
-  - Both are UTF-8 with BOM, so they open correctly in Excel.
+  - `<prefix>-airtime-<timestamp>.csv` holds one row every 5 seconds for the connected AP: time, SSID, BSSID, band, channel, channel utilization %, client count and RSSI. Blank means the AP does not advertise it.
+  - **All times are UTC**: the `TimeUtc` column in every log, the timestamp in the file names (ending in `Z`), and the clock labels on the graphs, roaming list and status text (marked `Z` or `UTC`).
+  - All three are UTF-8 with BOM, so they open correctly in Excel.
 
 Everything you change is saved to `%APPDATA%\WLANMon\settings.json` and restored next time, including the window size.
+
+## Running in the background (no window)
+
+Add `-Headless` to run without any UI. It does the same monitoring (pings your saved targets, polls the Wi-Fi adapter, samples airtime of the connected AP) and always writes the three CSV logs, which makes it suitable for long unattended captures or a scheduled task.
+
+```powershell
+# Until you press Ctrl+C
+powershell -NoProfile -ExecutionPolicy Bypass -File .\WLANMon.ps1 -Headless
+
+# For 2 hours, logging to a specific folder, hidden window
+powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File .\WLANMon.ps1 -Headless -Minutes 120 -LogFolder D:\WifiLogs
+```
+
+| Option | Meaning |
+|---|---|
+| `-Headless` | Run with no window. |
+| `-Minutes <n>` | Stop after `n` minutes. Default `0` = run until stopped. |
+| `-LogFolder <path>` | Write logs here instead of the saved log folder. |
+| `-Interface <name>` | Wi-Fi interface to watch (as shown in the adapter picker, for example `Wi-Fi`). Default: the first one. |
+
+- It uses your saved settings (ping targets, interval, timeout, packet size, log folder and file name prefix) but never changes them. Set the targets up once in the normal window first.
+- Output goes to the console: the three log paths at start, a one-line summary every minute (per-target average and loss, airtime, rows written) and a line whenever you roam.
+- Stop it with **Ctrl+C**. If it is running hidden, end the `powershell.exe` process (Task Manager or `Stop-Process`). Rows are written to disk as they happen, so nothing is lost either way.
+- Run it as the signed-in user. The Wi-Fi data comes from your session, and Windows' Location setting still affects what the scan list shows.
 
 ## Troubleshooting
 
@@ -89,7 +132,7 @@ Everything you change is saved to `%APPDATA%\WLANMon\settings.json` and restored
 
 ## Notes and limitations
 
-- Windows reports signal as a percentage on the status cards, so the dBm there is the usual estimate (`percent / 2 - 100`) and is labelled "est.". The Spectrum page uses the driver's real RSSI when it can read it.
+- The Signal card, graph, roam list and WLAN log use the live RSSI the driver reports for the current connection (labelled "live" on the card; logged as `SignalDbmSource` = `measured`). If the driver does not provide it, the dBm falls back to the usual estimate from Windows' percentage (`percent / 2 - 100`, labelled "est.", logged as `estimated`). The Spectrum page uses the real RSSI from each AP's beacon data.
 - There is no noise-floor data. The utilization strip is airtime utilization as each AP reports it, not an interference measurement.
 - Logs contain SSIDs, BSSIDs and MAC addresses. Treat them as **Internal** data and keep them out of source control (`.gitignore` already excludes them). Text that starts with `=`, `+`, `-` or `@` is prefixed in CSV output to prevent spreadsheet formula injection.
 - Ping uses .NET's `Ping` class directly. It does not run `ping.exe`, and typed host names are validated before use.
@@ -99,6 +142,6 @@ See [PLAN.md](PLAN.md) for the design notes.
 
 ## Version history
 
-- **1.0.0-beta:** rewrite. Timer-based (no more frozen window), structured parsing, multi-adapter, multi-target ping graph, Spectrum page with channel width and utilization, redesigned UI, saved settings, safer CSV logging.
+- **1.0.0-beta:** rewrite. Timer-based (no more frozen window), structured parsing, multi-adapter, multi-target ping graph, Spectrum page with channel width and utilization, Airtime page and log for the connected AP, redesigned UI, saved settings, safer CSV logging.
 - **0.02:** log output changed to ASCII so the CSV opens correctly in Excel (original fork).
 - **0.01:** original fork.

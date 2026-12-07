@@ -21,6 +21,20 @@
 .PARAMETER LibraryOnly
     Define the functions and return without showing the UI (used for testing).
 
+.PARAMETER Headless
+    Run with no window: ping the saved targets, poll the Wi-Fi adapter, sample airtime of the
+    connected AP and write all three CSV logs until Ctrl+C (or -Minutes elapses). Uses the saved
+    settings (targets, interval, log folder and prefix) but always logs and never changes them.
+
+.PARAMETER Minutes
+    With -Headless: stop after this many minutes. 0 (default) runs until stopped.
+
+.PARAMETER LogFolder
+    With -Headless: write the logs here instead of the saved log folder.
+
+.PARAMETER Interface
+    With -Headless: name of the Wi-Fi interface to watch (default: the first one).
+
 .NOTES
     Version history
     BETA v0.01  Original
@@ -30,7 +44,13 @@
                 persisted settings, safer CSV logging.
 #>
 [CmdletBinding()]
-param([switch]$LibraryOnly)
+param(
+    [switch]$LibraryOnly,
+    [switch]$Headless,
+    [ValidateRange(0, 100000)][int]$Minutes = 0,
+    [string]$LogFolder = '',
+    [string]$Interface = ''
+)
 
 $script:AppVersion = '1.0.0-beta'
 
@@ -52,6 +72,8 @@ public static extern uint WlanScan(System.IntPtr hClientHandle, ref System.Guid 
 public static extern uint WlanGetNetworkBssList(System.IntPtr hClientHandle, ref System.Guid pInterfaceGuid, System.IntPtr pDot11Ssid, int dot11BssType, bool bSecurityEnabled, System.IntPtr pReserved, out System.IntPtr ppWlanBssList);
 [System.Runtime.InteropServices.DllImport("wlanapi.dll")]
 public static extern void WlanFreeMemory(System.IntPtr pMemory);
+[System.Runtime.InteropServices.DllImport("wlanapi.dll")]
+public static extern uint WlanQueryInterface(System.IntPtr hClientHandle, ref System.Guid pInterfaceGuid, int OpCode, System.IntPtr pReserved, out uint pdwDataSize, out System.IntPtr ppData, System.IntPtr pWlanOpcodeValueType);
 '@
 }
 try { [void][WlanMon.Native]::SetProcessDPIAware() } catch { }
@@ -101,10 +123,14 @@ function Get-DefaultSettings {
         PingSize         = 32
         WindowMinutes    = 5
         ShowRssi         = $true
-        WindowWidth      = 1100
+        AirScan          = $false
+        DnsTargetsAdded  = $true
+        WindowWidth    = 1100
         WindowHeight     = 760
         Targets          = @(
             @{ Name = 'Default gateway'; Host = 'gateway'; Enabled = $true },
+            @{ Name = 'DNS server 1'; Host = 'dns1'; Enabled = $true },
+            @{ Name = 'DNS server 2'; Host = 'dns2'; Enabled = $true },
             @{ Name = 'Google DNS'; Host = '8.8.8.8'; Enabled = $true }
         )
     }
@@ -114,7 +140,7 @@ function Test-PingHost {
     param([string]$HostName)
     if ([string]::IsNullOrWhiteSpace($HostName)) { return $false }
     $h = $HostName.Trim()
-    if ($h -ieq 'gateway') { return $true }
+    if ($h -ieq 'gateway' -or $h -ieq 'dns1' -or $h -ieq 'dns2') { return $true }
     $ip = $null
     if ([System.Net.IPAddress]::TryParse($h, [ref]$ip)) {
         return ($h.Contains(':') -or ($h -split '\.').Count -eq 4)
@@ -148,6 +174,7 @@ function Import-Settings {
     if ($null -ne $j.WindowHeight)     { $s.WindowHeight     = Limit-Value $j.WindowHeight 620 5000 $s.WindowHeight }
     if ($null -ne $j.LogEnabled)       { $s.LogEnabled = [bool]$j.LogEnabled }
     if ($null -ne $j.ShowRssi)         { $s.ShowRssi = [bool]$j.ShowRssi }
+    if ($null -ne $j.AirScan)          { $s.AirScan = [bool]$j.AirScan }
     if ($j.LogFolder -is [string] -and $j.LogFolder.Trim()) { $s.LogFolder = $j.LogFolder.Trim() }
     if ($j.LogName -is [string] -and $j.LogName.Trim())     { $s.LogName = $j.LogName.Trim() }
 
@@ -160,6 +187,21 @@ function Import-Settings {
         }
         if ($list.Count -gt 0) { $s.Targets = $list.ToArray() }
     }
+
+    # One-time migration: settings saved by an older version don't have the DNS server targets, so add
+    # dns1/dns2 after the gateway once. The flag is saved afterwards, so removing them later sticks.
+    if ($j.DnsTargetsAdded -ne $true) {
+        $list = New-Object System.Collections.Generic.List[object]
+        foreach ($t in $s.Targets) { $list.Add($t) }
+        $at = 0
+        for ($i = 0; $i -lt $list.Count; $i++) { if ($list[$i].Host -ieq 'gateway') { $at = $i + 1; break } }
+        foreach ($d in @(@('DNS server 1', 'dns1'), @('DNS server 2', 'dns2'))) {
+            $dupe = @($list | Where-Object { $_.Host -ieq $d[1] -or $_.Name -ieq $d[0] }).Count -gt 0
+            if (-not $dupe -and $list.Count -lt $script:MaxTargets) { $list.Insert($at, @{ Name = $d[0]; Host = $d[1]; Enabled = $true }); $at++ }
+        }
+        $s.Targets = $list.ToArray()
+    }
+    $s.DnsTargetsAdded = $true
     $s
 }
 
@@ -245,7 +287,7 @@ function ConvertTo-WlanState {
 function ConvertTo-CsvField {
     param($Value)
     if ($null -eq $Value) { return '' }
-    if ($Value -is [datetime]) { return $Value.ToString('yyyy-MM-dd HH:mm:ss', $script:Inv) }
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss', $script:Inv) }
     if ($Value -is [double] -or $Value -is [single]) { return ([double]$Value).ToString('0.###', $script:Inv) }
     $s = [string]$Value
     # Neutralise spreadsheet formula injection from attacker-controlled text (e.g. an SSID of "=...")
@@ -262,20 +304,24 @@ function Open-Logs {
     $bad = [System.IO.Path]::GetInvalidFileNameChars()
     $prefix = (($script:S.LogName.ToCharArray() | ForEach-Object { if ($bad -contains $_) { '_' } else { $_ } }) -join '')
     if (-not $prefix) { $prefix = 'WLANMonLog' }
-    $ts = (Get-Date).ToString('yyyyMMdd-HHmmss', $script:Inv)
+    $ts = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss', $script:Inv) + 'Z'
     $enc = New-Object System.Text.UTF8Encoding($true)   # BOM so Excel reads it correctly
     $script:WlanLogPath = Join-Path $folder "$prefix-$ts.csv"
     $script:PingLogPath = Join-Path $folder "$prefix-ping-$ts.csv"
     $script:WlanLog = New-Object System.IO.StreamWriter($script:WlanLogPath, $false, $enc)
     $script:PingLog = New-Object System.IO.StreamWriter($script:PingLogPath, $false, $enc)
+    $script:AirLogPath = Join-Path $folder "$prefix-airtime-$ts.csv"
+    $script:AirLog = New-Object System.IO.StreamWriter($script:AirLogPath, $false, $enc)
     $script:WlanLog.AutoFlush = $true
     $script:PingLog.AutoFlush = $true
-    $script:WlanLog.WriteLine('Time,Interface,Description,GUID,MAC,State,SSID,BSSID,NetworkType,RadioType,Authentication,Cipher,Mode,Band,Channel,RxMbps,TxMbps,SignalPercent,EstimatedDbm,Profile')
-    $script:PingLog.WriteLine('Time,Target,Host,RttMs,Status')
+    $script:AirLog.AutoFlush = $true
+    $script:AirLog.WriteLine('TimeUtc,SSID,BSSID,Band,Channel,ChannelUtilizationPercent,ClientCount,RssiDbm')
+    $script:WlanLog.WriteLine('TimeUtc,Interface,Description,GUID,MAC,State,SSID,BSSID,NetworkType,RadioType,Authentication,Cipher,Mode,Band,Channel,RxMbps,TxMbps,SignalPercent,SignalDbm,SignalDbmSource,Profile')
+    $script:PingLog.WriteLine('TimeUtc,Target,Host,RttMs,Status')
 }
 
 function Close-Logs {
-    foreach ($n in 'WlanLog', 'PingLog') {
+    foreach ($n in 'WlanLog', 'PingLog', 'AirLog') {
         $w = Get-Variable -Name $n -Scope Script -ValueOnly -ErrorAction SilentlyContinue
         if ($w) { try { $w.Dispose() } catch { } ; Set-Variable -Name $n -Scope Script -Value $null }
     }
@@ -313,6 +359,51 @@ function Get-GatewayAddress {
     $addr
 }
 
+# IPv4 address, gateway and DNS servers of the selected Wi-Fi adapter (cached for 5 s)
+$script:IpCache = @{ At = [datetime]::MinValue; Guid = ''; Info = $null }
+function Get-IpInfo {
+    param([string]$Guid)
+    $now = [datetime]::Now
+    if (($now - $script:IpCache.At).TotalSeconds -lt 5 -and $script:IpCache.Guid -eq $Guid) { return $script:IpCache.Info }
+    $info = $null
+    try {
+        $nic = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
+            Where-Object { $_.Id.Trim('{', '}') -ieq $Guid } | Select-Object -First 1
+        if ($nic) {
+            $p = $nic.GetIPProperties()
+            $ua = $p.UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1
+            $gw = @($p.GatewayAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' -and $_.Address.ToString() -ne '0.0.0.0' } | ForEach-Object { $_.Address.ToString() })
+            $dns = @($p.DnsAddresses | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | ForEach-Object { $_.ToString() })
+            $info = [pscustomobject]@{
+                Ip      = $(if ($ua) { $ua.Address.ToString() } else { '' })
+                Prefix  = $(if ($ua) { [int]$ua.PrefixLength } else { 0 })
+                Mask    = $(if ($ua -and $ua.IPv4Mask) { $ua.IPv4Mask.ToString() } else { '' })
+                Gateway = ($gw -join ', ')
+                Dns     = ($dns -join ', ')
+                DnsList = $dns
+            }
+        }
+    } catch { }
+    $script:IpCache = @{ At = $now; Guid = $Guid; Info = $info }
+    $info
+}
+
+# Resolve the special hosts 'gateway', 'dns1', 'dns2' to the Wi-Fi adapter's current addresses.
+# Returns the host unchanged if it is not a keyword, or $null when the keyword has no address right now.
+function Resolve-PingHost {
+    param([string]$HostName)
+    switch -regex ($HostName) {
+        '^(?i)gateway$' { return (Get-GatewayAddress $script:CurrentGuid) }
+        '^(?i)dns([12])$' {
+            $i = [int]$Matches[1] - 1
+            $ip = Get-IpInfo $script:CurrentGuid
+            if ($ip -and $ip.DnsList -and @($ip.DnsList).Count -gt $i) { return @($ip.DnsList)[$i] }
+            return $null
+        }
+        default { return $HostName }
+    }
+}
+
 function New-Target {
     param([string]$Name, [string]$HostName, [bool]$Enabled = $true)
     $used = @($script:Targets | ForEach-Object { $_.ColorHex })
@@ -348,7 +439,7 @@ function Add-PingTarget {
     # Returns $null on success or an error message.
     param([string]$Name, [string]$HostName)
     $Name = $Name.Trim(); $HostName = $HostName.Trim()
-    if (-not (Test-PingHost $HostName)) { return 'Enter a valid IPv4/IPv6 address or host name (or "gateway").' }
+    if (-not (Test-PingHost $HostName)) { return 'Enter a valid IPv4/IPv6 address or host name (or "gateway", "dns1", "dns2").' }
     if (-not $Name) { $Name = $HostName }
     if ($script:Targets.Count -ge $script:MaxTargets) { return "Maximum of $($script:MaxTargets) targets reached." }
     if (@($script:Targets | Where-Object { $_.Host -ieq $HostName }).Count -gt 0) { return 'That host is already in the list.' }
@@ -368,7 +459,7 @@ function Add-PingSample {
     }
     $script:GraphDirty = $true
     # Surface real failures (not ordinary timeouts) so they are visible without digging
-    if ($null -eq $Rtt -and $Status -ne 'Timed out' -and $script:ui) {
+    if ($null -eq $Rtt -and $Status -ne 'Timed out' -and $Status -notlike 'No *' -and $script:ui) {   # 'No gateway' / 'No DNS server' show in the table instead
         Set-StatusText "Ping '$($Target.Name)': $Status" $true
     }
 }
@@ -394,9 +485,8 @@ function Invoke-PingTick {
         }
         if (-not $t.Pending -and $t.Enabled -and ($now - $t.LastSent).TotalMilliseconds -ge $interval) {
             $t.LastSent = $now
-            $target = $t.Host
-            if ($target -ieq 'gateway') { $target = Get-GatewayAddress $script:CurrentGuid }
-            if (-not $target) { Add-PingSample $t $now $null 'No gateway'; continue }
+            $target = Resolve-PingHost $t.Host
+            if (-not $target) { Add-PingSample $t $now $null $(if ($t.Host -ieq 'gateway') { 'No gateway' } else { 'No DNS server' }); continue }
             try {
                 $t.SentAt = $now
                 $buf = New-Object byte[] $script:S.PingSize
@@ -451,6 +541,14 @@ $script:RoamTimes = New-Object System.Collections.Generic.List[datetime]
 $script:RssiHist = New-Object System.Collections.Generic.List[object]
 $script:WlanLog = $null
 $script:PingLog = $null
+$script:AirLog = $null
+# Airtime history of the connected AP (channel utilization %, client count, RSSI)
+$script:AirHist = New-Object System.Collections.Generic.List[object]
+$script:AirNext = [datetime]::MinValue
+$script:AirScanNext = [datetime]::MinValue
+$script:AirLast = $null
+$script:AirStatus = ''
+$script:AirHoverX = $null
 
 # --------------------------------------------------------------------------------------
 # Spectrum: neighbouring APs from 'netsh wlan show networks mode=bssid'
@@ -568,6 +666,40 @@ function Invoke-WlanScan {
     ''
 }
 
+# Live RSSI (dBm) of the current connection straight from the driver (wlan_intf_opcode_rssi = 0x10000102).
+# Much more accurate than the percentage-based estimate. Returns $null if unavailable.
+function Get-LiveRssi {
+    param([string]$GuidText)
+    if (-not $GuidText) { return $null }
+    $handle = [System.IntPtr]::Zero
+    [uint32]$ver = 0
+    try {
+        if ([WlanMon.Native]::WlanOpenHandle(2, [System.IntPtr]::Zero, [ref]$ver, [ref]$handle) -ne 0) { return $null }
+        try {
+            $guid = [System.Guid]::Parse($GuidText)
+            [uint32]$size = 0
+            $data = [System.IntPtr]::Zero
+            $rc = [WlanMon.Native]::WlanQueryInterface($handle, [ref]$guid, 0x10000102, [System.IntPtr]::Zero, [ref]$size, [ref]$data, [System.IntPtr]::Zero)
+            if ($rc -ne 0 -or $data -eq [System.IntPtr]::Zero) { return $null }
+            try {
+                if ($size -lt 4) { return $null }
+                $v = [System.Runtime.InteropServices.Marshal]::ReadInt32($data, 0)
+                if ($v -lt 0 -and $v -gt -120) { return [int]$v }
+            } finally { [WlanMon.Native]::WlanFreeMemory($data) }
+        } finally { [void][WlanMon.Native]::WlanCloseHandle($handle, [System.IntPtr]::Zero) }
+    } catch { }
+    $null
+}
+
+# Replace the percentage-based dBm estimate in a WLAN state with the live RSSI when the driver provides it.
+function Set-LiveSignal {
+    param($State)
+    $State | Add-Member -NotePropertyName DbmReal -NotePropertyValue $false -Force
+    if (-not $State.Connected) { return }
+    $r = Get-LiveRssi ($State.Guid.Trim('{', '}'))
+    if ($null -ne $r) { $State.EstDbm = $r; $State.DbmReal = $true }
+}
+
 function Get-IeInfo {
     # Decode channel width / centre frequency / BSS Load from an AP's raw information elements.
     param([byte[]]$Ie, [double]$FreqMHz)
@@ -624,6 +756,8 @@ function Get-IeInfo {
 function Get-BssEnrichment {
     # Read the driver's BSS list (WlanGetNetworkBssList) and return per-BSSID width, centre,
     # utilization, clients and real RSSI. Never throws; on failure Map is empty and Error says why.
+    # -OnlyBssid (lower-case aa:bb:...) decodes just that AP, which is much cheaper for polling.
+    param([string]$OnlyBssid = '')
     $map = @{}
     $guidText = $script:CurrentGuid
     if (-not $guidText) { return [pscustomobject]@{ Map = $map; Error = 'no adapter selected' } }
@@ -654,6 +788,7 @@ function Get-BssEnrichment {
                     $mac = New-Object 'string[]' 6
                     for ($j = 0; $j -lt 6; $j++) { $mac[$j] = '{0:x2}' -f $mar::ReadByte($ep, 40 + $j) }
                     $bssid = $mac -join ':'
+                    if ($OnlyBssid -and $bssid -ne $OnlyBssid) { continue }
                     $rssi = $mar::ReadInt32($ep, 56)
                     $freq = $mar::ReadInt32($ep, 92) / 1000.0
                     $ie = New-Object byte[] $ieSize
@@ -744,21 +879,41 @@ function Set-DarkInput {
     if ($Ctl -is [System.Windows.Forms.TextBox] -or $Ctl -is [System.Windows.Forms.NumericUpDown]) { $Ctl.BorderStyle = 'FixedSingle' }
 }
 
+# A status card. Full text is always available by hovering over it or clicking it (tooltip),
+# so nothing is lost when a narrow window truncates the text with "…".
+# -Compact makes a one-line card (title on the left, text on the right) for the second row.
 function New-Card {
-    param([string]$Title)
+    param([string]$Title, [switch]$Compact)
     $C = $script:C
-    $p = New-Ctl Panel @{ Dock = 'Fill'; BackColor = $C.Panel; Margin = (New-Pad 4); Padding = (New-Pad 12 8 8 8) }
-    $t = New-Lbl $Title $script:Fonts.Small $C.Muted @{ Dock = 'Top'; Height = 18 }
-    $v = New-Lbl '–' $script:Fonts.Big $C.Text @{ Dock = 'Top'; Height = 38 }
-    $s = New-Lbl '' $script:Fonts.Small $C.Muted @{ Dock = 'Top'; Height = 20 }
-    $p.Controls.AddRange(@($s, $v, $t))
-    @{ Panel = $p; Value = $v; Sub = $s }
+    if (-not $script:CardTip) {
+        $script:CardTip = New-Object System.Windows.Forms.ToolTip
+        $script:CardTip.AutoPopDelay = 30000; $script:CardTip.InitialDelay = 350; $script:CardTip.ReshowDelay = 100; $script:CardTip.ShowAlways = $true
+    }
+    $s = $null
+    if ($Compact) {
+        $p = New-Ctl Panel @{ Dock = 'Fill'; BackColor = $C.Panel; Margin = (New-Pad 4); Padding = (New-Pad 12 2 8 2) }
+        $t = New-Lbl $Title $script:Fonts.Small $C.Muted @{ Dock = 'Left'; Width = 120; TextAlign = 'MiddleLeft' }
+        $v = New-Lbl '–' $script:Fonts.Body $C.Text @{ Dock = 'Fill'; TextAlign = 'MiddleLeft' }
+        $p.Controls.AddRange(@($v, $t))   # Fill first, then the Left-docked title
+        $s = New-Lbl '' $script:Fonts.Small $C.Muted @{ Visible = $false }   # unused in compact cards; keeps callers simple
+    } else {
+        $p = New-Ctl Panel @{ Dock = 'Fill'; BackColor = $C.Panel; Margin = (New-Pad 4); Padding = (New-Pad 12 6 8 6) }
+        $t = New-Lbl $Title $script:Fonts.Small $C.Muted @{ Dock = 'Top'; Height = 18 }
+        $v = New-Lbl '–' $script:Fonts.Big $C.Text @{ Dock = 'Top'; Height = 38 }
+        $s = New-Lbl '' $script:Fonts.Small $C.Muted @{ Dock = 'Top'; Height = 20 }
+        $p.Controls.AddRange(@($s, $v, $t))
+    }
+    $card = @{ Panel = $p; Value = $v; Sub = $s; Title = $Title; Compact = [bool]$Compact; LastTip = ''; Controls = @($p, $t, $v) }
+    # Hover tooltips only. A click-triggered Show() fought with the hover tooltip (it flickered and
+    # vanished), so there is no click handler.
+    if (-not $Compact) { $card.Controls += $s }
+    $card
 }
 
 function Show-Page {
     param([string]$Name)
     $ui = $script:ui
-    foreach ($k in 'Live', 'Spectrum', 'Roam', 'Targets', 'Settings') {
+    foreach ($k in 'Live', 'Spectrum', 'Airtime', 'Roam', 'Targets', 'Settings') {
         $ui.Pages[$k].Visible = ($k -eq $Name)
         $ui.Nav[$k].BackColor = $(if ($k -eq $Name) { $script:C.Panel2 } else { $script:C.Bg })
         $ui.Nav[$k].ForeColor = $(if ($k -eq $Name) { $script:C.Accent } else { $script:C.Muted })
@@ -789,6 +944,9 @@ function Build-UI {
         Roam   = New-Object System.Drawing.Pen($C.Roam, 1)
         Rssi   = New-Object System.Drawing.Pen($C.Rssi, 1.5)
         SigMin = New-Object System.Drawing.Pen($C.Bad, 1)
+        AirUtil = New-Object System.Drawing.Pen($C.Warn, 2)
+        AirSta = New-Object System.Drawing.Pen($C.Accent, 2)
+        AccentB = New-Object System.Drawing.SolidBrush($C.Accent)
         Loss   = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(90, $C.Bad), 1)
         LossB  = New-Object System.Drawing.SolidBrush($C.Bad)
         TipBg  = New-Object System.Drawing.SolidBrush((Get-Color '#1F2430'))
@@ -820,12 +978,14 @@ function Build-UI {
     Set-DarkInput $ui.IfCombo
     $ui.Start = New-FlatButton 'Start' 100 $true
     $ui.Start.Location = New-Object System.Drawing.Point(330, 18)
-    $ui.Pill = New-Lbl '● No adapter' $script:Fonts.Bold $C.Muted @{ Location = (New-Object System.Drawing.Point(446, 22)); Size = (New-Object System.Drawing.Size(150, 22)); TextAlign = 'MiddleLeft' }
-    $ui.Status = New-Lbl '' $script:Fonts.Small $C.Muted @{ Anchor = 'Top,Right'; Location = (New-Object System.Drawing.Point(600, 22)); Size = (New-Object System.Drawing.Size(400, 22)); TextAlign = 'MiddleRight' }
-    $hdr.Controls.AddRange(@($ui.IfLabel, $ui.IfCombo, $ui.Start, $ui.Pill, $ui.Status))
+    $ui.Pill = New-Lbl '● No adapter' $script:Fonts.Bold $C.Muted @{ Location = (New-Object System.Drawing.Point(446, 22)); Size = (New-Object System.Drawing.Size(140, 22)); TextAlign = 'MiddleLeft' }
+    # Quick logging switch (mirrors the one on the Settings page)
+    $ui.ChkLogTop = New-Ctl CheckBox @{ Text = 'Log to CSV'; Checked = [bool]$script:S.LogEnabled; ForeColor = $C.Text; AutoSize = $true; Location = (New-Object System.Drawing.Point(596, 20)); Cursor = 'Hand' }
+    $ui.Status = New-Lbl '' $script:Fonts.Small $C.Muted @{ Anchor = 'Top,Right'; Location = (New-Object System.Drawing.Point(710, 22)); Size = (New-Object System.Drawing.Size(290, 22)); TextAlign = 'MiddleRight' }
+    $hdr.Controls.AddRange(@($ui.IfLabel, $ui.IfCombo, $ui.Start, $ui.Pill, $ui.ChkLogTop, $ui.Status))
 
     # ---- Cards ----
-    $cards = New-Ctl TableLayoutPanel @{ Dock = 'Top'; Height = 96; ColumnCount = 6; RowCount = 1; Padding = (New-Pad 8 6 8 2); BackColor = $C.Bg }
+    $cards = New-Ctl TableLayoutPanel @{ Dock = 'Top'; Height = 92; ColumnCount = 6; RowCount = 1; Padding = (New-Pad 8 6 8 0); BackColor = $C.Bg }
     foreach ($w in 26, 16, 16, 14, 14, 14) { [void]$cards.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('Percent', $w))) }
     $ui.CardNet = New-Card 'NETWORK'
     $ui.CardSig = New-Card 'SIGNAL'
@@ -835,12 +995,22 @@ function Build-UI {
     $ui.CardSec = New-Card 'SECURITY'
     $i = 0
     foreach ($cd in $ui.CardNet, $ui.CardSig, $ui.CardChan, $ui.CardTx, $ui.CardRx, $ui.CardSec) { $cards.Controls.Add($cd.Panel, $i, 0); $i++ }
+
+    # Second, compact row: adapter and addressing details
+    $cards2 = New-Ctl TableLayoutPanel @{ Dock = 'Top'; Height = 44; ColumnCount = 2; RowCount = 1; Padding = (New-Pad 8 0 8 2); BackColor = $C.Bg }
+    foreach ($w in 42, 58) { [void]$cards2.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('Percent', $w))) }
+    # Fixed 100% row so the cards fill the strip instead of collapsing to their (tiny) preferred height
+    [void]$cards2.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('Percent', 100)))
+    [void]$cards.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('Percent', 100)))
+    $ui.CardAdp = New-Card 'WI-FI ADAPTER' -Compact
+    $ui.CardIp = New-Card 'IP · GW · DNS' -Compact
+    $cards2.Controls.Add($ui.CardAdp.Panel, 0, 0); $cards2.Controls.Add($ui.CardIp.Panel, 1, 0)
     $ui.CardNet.Value.Font = $script:Fonts.Bold
     $ui.CardNet.Value.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 13)
 
     # ---- Nav ----
     $nav = New-Ctl FlowLayoutPanel @{ Dock = 'Top'; Height = 38; BackColor = $C.Bg; Padding = (New-Pad 8 4 8 0) }
-    foreach ($n in @(@('Live', 'Live graph'), @('Spectrum', 'Spectrum'), @('Roam', 'Roaming log'), @('Targets', 'Ping targets'), @('Settings', 'Settings'))) {
+    foreach ($n in @(@('Live', 'Live graph'), @('Spectrum', 'Spectrum'), @('Airtime', 'Airtime'), @('Roam', 'Roaming log'), @('Targets', 'Ping targets'), @('Settings', 'Settings'))) {
         $b = New-Ctl Button @{ Text = $n[1]; Width = 120; Height = 32; FlatStyle = 'Flat'; Cursor = 'Hand'; Font = $script:Fonts.Bold; BackColor = $C.Bg; ForeColor = $C.Muted; Tag = $n[0]; UseVisualStyleBackColor = $false }
         $b.FlatAppearance.BorderSize = 0
         $b.Add_Click({ param($s, $e) Show-Page $s.Tag })
@@ -850,7 +1020,7 @@ function Build-UI {
 
     # ---- Pages ----
     $content = New-Ctl Panel @{ Dock = 'Fill'; BackColor = $C.Bg; Padding = (New-Pad 12 4 12 12) }
-    foreach ($k in 'Live', 'Spectrum', 'Roam', 'Targets', 'Settings') {
+    foreach ($k in 'Live', 'Spectrum', 'Airtime', 'Roam', 'Targets', 'Settings') {
         $pg = New-Ctl Panel @{ Dock = 'Fill'; BackColor = $C.Panel; Visible = $false }
         $ui.Pages[$k] = $pg
         $content.Controls.Add($pg)
@@ -873,6 +1043,7 @@ function Build-UI {
     $ui.WinCombo.SelectedIndex = @(1, 5, 15, 30).IndexOf([int]$script:S.WindowMinutes)
     $ui.WinCombo.Add_SelectedIndexChanged({
             $script:S.WindowMinutes = @(1, 5, 15, 30)[$script:ui.WinCombo.SelectedIndex]
+            if ($script:ui.AirWin -and $script:ui.AirWin.SelectedIndex -ne $script:ui.WinCombo.SelectedIndex) { $script:ui.AirWin.SelectedIndex = $script:ui.WinCombo.SelectedIndex }
             $script:GraphDirty = $true; $script:ui.Graph.Invalidate()
         })
     $ui.ChkRssi = New-Ctl CheckBox @{ Text = 'Show signal (RSSI)'; Checked = [bool]$script:S.ShowRssi; ForeColor = $C.Text; Location = (New-Object System.Drawing.Point(205, 10)); AutoSize = $true }
@@ -883,6 +1054,7 @@ function Build-UI {
     $ui.ClearData.Add_Click({
             foreach ($t in $script:Targets) { $t.Samples.Clear(); $t.LastText = '' }
             $script:RssiHist.Clear(); $script:RoamTimes.Clear()
+            $script:AirHist.Clear(); $script:AirLast = $null; $script:ui.AirGraph.Invalidate()
             $script:ui.Graph.Invalidate()
         })
     $tool.Controls.AddRange(@($ui.WinCombo, $ui.ChkRssi, $ui.ClearData))
@@ -950,10 +1122,39 @@ function Build-UI {
     $specSplit = New-Ctl Splitter @{ Dock = 'Bottom'; Height = 6; BackColor = $C.Border; MinExtra = 150; MinSize = 60 }
     $ui.Pages.Spectrum.Controls.AddRange(@($spec, $stool, $specSplit, $ui.SpecList))
 
+    # Airtime page: channel utilization and client count of the connected AP over time
+    $air = New-Ctl Panel @{ Dock = 'Fill'; BackColor = $C.Bg }
+    [System.Windows.Forms.Control].GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic').SetValue($air, $true)
+    $ui.AirGraph = $air
+    $air.Add_Paint({ param($s, $e) try { Draw-Airtime $e.Graphics $s.ClientSize.Width $s.ClientSize.Height } catch { Set-StatusText "Airtime error: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))" $true } })
+    $air.Add_Resize({ param($s, $e) $s.Invalidate() })
+    $air.Add_MouseMove({ param($s, $e) $script:AirHoverX = $e.X; $s.Invalidate() })
+    $air.Add_MouseLeave({ param($s, $e) $script:AirHoverX = $null; $s.Invalidate() })
+
+    $atool = New-Ctl Panel @{ Dock = 'Top'; Height = 38; BackColor = $C.Panel; Padding = (New-Pad 10 6 10 4) }
+    $atool.Controls.Add((New-Lbl 'Time window' $script:Fonts.Body $C.Muted @{ Location = (New-Object System.Drawing.Point(12, 11)); Size = (New-Object System.Drawing.Size(80, 20)) }))
+    $ui.AirWin = New-Ctl ComboBox @{ DropDownStyle = 'DropDownList'; FlatStyle = 'Flat'; Location = (New-Object System.Drawing.Point(95, 7)); Width = 90 }
+    Set-DarkInput $ui.AirWin
+    [void]$ui.AirWin.Items.AddRange(@('1 minute', '5 minutes', '15 minutes', '30 minutes'))
+    $ui.AirWin.SelectedIndex = @(1, 5, 15, 30).IndexOf([int]$script:S.WindowMinutes)
+    $ui.AirWin.Add_SelectedIndexChanged({
+            $script:S.WindowMinutes = @(1, 5, 15, 30)[$script:ui.AirWin.SelectedIndex]
+            if ($script:ui.WinCombo.SelectedIndex -ne $script:ui.AirWin.SelectedIndex) { $script:ui.WinCombo.SelectedIndex = $script:ui.AirWin.SelectedIndex }
+            $script:ui.AirGraph.Invalidate()
+        })
+    $ui.ChkAirScan = New-Ctl CheckBox @{ Text = 'Ask Windows for a fresh scan every 30 s'; Checked = [bool]$script:S.AirScan; ForeColor = $C.Text; Location = (New-Object System.Drawing.Point(205, 10)); AutoSize = $true }
+    $ui.ChkAirScan.Add_CheckedChanged({ $script:S.AirScan = $script:ui.ChkAirScan.Checked; $script:AirScanNext = [datetime]::MinValue })
+    $ui.AirClear = New-FlatButton 'Clear data' 90
+    $ui.AirClear.Height = 26
+    $ui.AirClear.Location = New-Object System.Drawing.Point(500, 6)
+    $ui.AirClear.Add_Click({ $script:AirHist.Clear(); $script:AirLast = $null; $script:ui.AirGraph.Invalidate() })
+    $atool.Controls.AddRange(@($ui.AirWin, $ui.ChkAirScan, $ui.AirClear))
+    $ui.Pages.Airtime.Controls.AddRange(@($air, $atool))
+
     # Roaming page
-    $ui.RoamList = New-Ctl ListView @{ Dock = 'Fill' }
+    $ui.RoamList =New-Ctl ListView @{ Dock = 'Fill' }
     Set-DarkListView $ui.RoamList
-    foreach ($col in @(@('#', 40), @('Time', 150), @('From BSSID', 150), @('To BSSID', 150), @('Channel', 70), @('Signal before → after', 150), @('Disconnected', 100))) {
+    foreach ($col in @(@('#', 40), @('Time (UTC)', 150), @('From BSSID', 150), @('To BSSID', 150), @('Channel', 70), @('Signal before → after', 150), @('Disconnected', 100))) {
         [void]$ui.RoamList.Columns.Add($col[0], $col[1])
     }
     $rtool = New-Ctl Panel @{ Dock = 'Top'; Height = 44; BackColor = $C.Panel; Padding = (New-Pad 10 7 10 4) }
@@ -994,7 +1195,7 @@ function Build-UI {
     Set-DarkInput $ui.AddName; Set-DarkInput $ui.AddHost
     $ui.AddBtn = New-FlatButton 'Add' 70 $true; $ui.AddBtn.Location = New-Object System.Drawing.Point(402, 29)
     $ui.RemBtn = New-FlatButton 'Remove selected' 130; $ui.RemBtn.Location = New-Object System.Drawing.Point(482, 29)
-    $ui.AddMsg = New-Lbl 'Name (optional)   ·   IP or host name   ·   use "gateway" for the Wi-Fi adapter''s default gateway' $script:Fonts.Small $C.Muted @{ Location = (New-Object System.Drawing.Point(12, 60)); Size = (New-Object System.Drawing.Size(700, 18)) }
+    $ui.AddMsg = New-Lbl 'Name (optional)   ·   IP or host name   ·   use "gateway", "dns1" or "dns2" for the adapter''s gateway / DNS servers' $script:Fonts.Small $C.Muted @{ Location = (New-Object System.Drawing.Point(12, 60)); Size = (New-Object System.Drawing.Size(700, 18)) }
     $ttool.Controls.AddRange(@($ui.AddName, $ui.AddHost, $ui.AddBtn, $ui.RemBtn, $ui.AddMsg))
     $numSpec = @(
         @('Interval (ms)', 'NumInterval', 200, 60000, 'PingIntervalMs', 12),
@@ -1068,7 +1269,7 @@ function Build-UI {
         })
     & $addRow 'Minimum data rate (Mbps)' $ui.NumRate; $y += 36
     $sp.Controls.Add((New-Lbl 'Logging' $script:Fonts.Bold $C.Text @{ Location = (New-Object System.Drawing.Point(16, ($y + 8))); Size = (New-Object System.Drawing.Size(200, 20)) })); $y += 36
-    $ui.ChkLog = New-Ctl CheckBox @{ Text = 'Write WLAN and ping results to CSV while monitoring'; Checked = [bool]$script:S.LogEnabled; ForeColor = $C.Text; AutoSize = $true }
+    $ui.ChkLog = New-Ctl CheckBox @{ Text = 'Write WLAN, ping and airtime results to CSV while monitoring'; Checked = [bool]$script:S.LogEnabled; ForeColor = $C.Text; AutoSize = $true }
     & $addRow '' $ui.ChkLog 16; $y += 32
     $ui.LogFolder = New-Ctl TextBox @{ Text = $script:S.LogFolder; Width = 420 }
     Set-DarkInput $ui.LogFolder
@@ -1080,9 +1281,13 @@ function Build-UI {
     $ui.OpenLogs = New-FlatButton 'Open log folder' 130; $ui.OpenLogs.Location = New-Object System.Drawing.Point(220, $y); $sp.Controls.Add($ui.OpenLogs); $y += 40
     $ui.LogInfo = New-Lbl 'Logging off' $script:Fonts.Small $C.Muted @{ Location = (New-Object System.Drawing.Point(16, $y)); Size = (New-Object System.Drawing.Size(760, 36)); AutoEllipsis = $false }
     $sp.Controls.Add($ui.LogInfo); $y += 44
-    $sp.Controls.Add((New-Lbl ("Settings are saved to $($script:SettingsPath)`nLogs contain SSIDs, BSSIDs and MAC addresses; handle them as Internal data and do not commit them to source control.`ndBm is an estimate derived from Windows' signal percentage.") $script:Fonts.Small $C.Muted @{ Location = (New-Object System.Drawing.Point(16, $y)); Size = (New-Object System.Drawing.Size(760, 56)); AutoEllipsis = $false }))
+    $sp.Controls.Add((New-Lbl ("Settings are saved to $($script:SettingsPath)`nLogs contain SSIDs, BSSIDs and MAC addresses; handle them as Internal data and do not commit them to source control.`ndBm is the live RSSI from the driver; if the driver does not provide it, an estimate from Windows' signal percentage is used (shown as est.).") $script:Fonts.Small $C.Muted @{ Location = (New-Object System.Drawing.Point(16, $y)); Size = (New-Object System.Drawing.Size(760, 56)); AutoEllipsis = $false }))
 
+    $ui.ChkLogTop.Add_CheckedChanged({
+            if ($script:ui.ChkLog.Checked -ne $script:ui.ChkLogTop.Checked) { $script:ui.ChkLog.Checked = $script:ui.ChkLogTop.Checked }
+        })
     $ui.ChkLog.Add_CheckedChanged({
+            if ($script:ui.ChkLogTop.Checked -ne $script:ui.ChkLog.Checked) { $script:ui.ChkLogTop.Checked = $script:ui.ChkLog.Checked }
             $script:S.LogEnabled = $script:ui.ChkLog.Checked
             if ($script:Running) {
                 if ($script:S.LogEnabled) {
@@ -1109,7 +1314,7 @@ function Build-UI {
         })
 
     # Dock order: Fill control first, then edge controls (last added is outermost)
-    $f.Controls.AddRange(@($content, $nav, $cards, $hdr))
+    $f.Controls.AddRange(@($content, $nav, $cards2, $cards, $hdr))
 
     # ---- Timers ----
     $script:WlanTimer = New-Object System.Windows.Forms.Timer; $script:WlanTimer.Interval = 1000
@@ -1171,6 +1376,10 @@ function Build-UI {
 
 function Set-StatusText {
     param([string]$Text, [bool]$IsError = $false)
+    if (-not $script:ui) {   # headless: no window, so print instead
+        Write-Host ("[{0:HH:mm:ss} UTC] {1}" -f [datetime]::UtcNow, $Text) -ForegroundColor $(if ($IsError) { 'Red' } else { 'Gray' })
+        return
+    }
     $script:ui.Status.Text = $Text
     $script:ui.Status.ForeColor = $(if ($IsError) { $script:C.Bad } else { $script:C.Muted })
 }
@@ -1212,7 +1421,7 @@ function Update-StatsList {
         $t = $it.Tag
         $st = Get-TargetStats $t $since
         $hostText = $t.Host
-        if ($t.Host -ieq 'gateway') { $gw = Get-GatewayAddress $script:CurrentGuid; if ($gw) { $hostText = "gateway ($gw)" } }
+        if ($t.Host -match '^(?i)(gateway|dns[12])$') { $res = Resolve-PingHost $t.Host; if ($res) { $hostText = "$($t.Host) ($res)" } }
         $it.Text = $t.Name; $it.ForeColor = $t.Color
         $it.SubItems[1].Text = $hostText
         $it.SubItems[2].Text = $(if ($t.LastText) { $t.LastText } else { '–' })
@@ -1229,10 +1438,18 @@ function Update-StatsList {
 # WLAN update
 # --------------------------------------------------------------------------------------
 function Set-Card {
-    param($Card, [string]$Value, [string]$Sub, $Color = $null)
-    $Card.Value.Text = $Value
-    $Card.Sub.Text = $Sub
+    param($Card, [string]$Value, [string]$Sub, $Color = $null, [string]$Tip = '')
+    $joined = (@($Value, $Sub) | Where-Object { $_ }) -join '   ·   '
+    if ($Card.Compact) { $Card.Value.Text = $joined }
+    else { $Card.Value.Text = $Value; $Card.Sub.Text = $Sub }
     $Card.Value.ForeColor = $(if ($Color) { $Color } else { $script:C.Text })
+    # Hover / click text: the full, untruncated content (or the caller's detailed text)
+    $body = $(if ($Tip) { $Tip } else { (@($Value, $Sub) | Where-Object { $_ }) -join "`n" })
+    $text = "$($Card.Title)`n$body"
+    if ($text -ne $Card.LastTip) {
+        $Card.LastTip = $text
+        foreach ($c in $Card.Controls) { $script:CardTip.SetToolTip($c, $text) }
+    }
 }
 
 function Set-Pill {
@@ -1280,13 +1497,14 @@ function Update-WlanCore {
     if (-not $h) {
         $script:Wlan = $null
         Set-Pill '● No Wi-Fi adapter' $C.Muted
-        foreach ($cd in $ui.CardNet, $ui.CardSig, $ui.CardChan, $ui.CardTx, $ui.CardRx, $ui.CardSec) { Set-Card $cd '–' '' }
+        foreach ($cd in $ui.CardNet, $ui.CardSig, $ui.CardChan, $ui.CardTx, $ui.CardRx, $ui.CardSec, $ui.CardAdp, $ui.CardIp) { Set-Card $cd '–' '' }
         $ui.CardNet.Sub.Text = 'WLAN service not running or no adapter'
         Update-StatsList; Update-TargetList
         return
     }
 
     $st = ConvertTo-WlanState $h
+    Set-LiveSignal $st
     $script:Wlan = $st
     $script:CurrentGuid = $st.Guid.Trim('{', '}')
 
@@ -1306,7 +1524,7 @@ function Update-WlanCore {
                 $before = $(if ($null -ne $script:LastDbm) { "$($script:LastDbm)" } else { '?' })
                 $n = $ui.RoamList.Items.Count + 1
                 $it = New-Object System.Windows.Forms.ListViewItem("$n")
-                foreach ($txt in @($now.ToString('yyyy-MM-dd HH:mm:ss', $script:Inv), $script:LastBssid, $st.Bssid, "$($st.Channel)", "$before → $($st.EstDbm) dBm", $down)) { [void]$it.SubItems.Add($txt) }
+                foreach ($txt in @($now.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss', $script:Inv), $script:LastBssid, $st.Bssid, "$($st.Channel)", "$before → $($st.EstDbm) dBm", $down)) { [void]$it.SubItems.Add($txt) }
                 [void]$ui.RoamList.Items.Add($it)
                 $it.EnsureVisible()
                 $ui.RoamCount.Text = "$n roam$(if ($n -ne 1) { 's' })"
@@ -1324,18 +1542,34 @@ function Update-WlanCore {
         }
     } else {
         Set-Pill '● Disconnected' $C.Bad
-        foreach ($cd in $ui.CardNet, $ui.CardSig, $ui.CardChan, $ui.CardTx, $ui.CardRx, $ui.CardSec) { Set-Card $cd '–' '' }
+        foreach ($cd in $ui.CardNet, $ui.CardSig, $ui.CardChan, $ui.CardTx, $ui.CardRx, $ui.CardSec, $ui.CardAdp, $ui.CardIp) { Set-Card $cd '–' '' }
         $ui.CardNet.Sub.Text = $st.State
         if (-not $script:DisconnectedAt) { $script:DisconnectedAt = $now }
     }
 
+    # Adapter card is shown whether or not we are connected
+    $adpTop = $(if ($st.Description) { $st.Description } else { $st.Name })
+    $adpSub = ((@($st.Name, $st.Mac) | Where-Object { $_ }) -join '  ·  ')
+    Set-Card $ui.CardAdp $adpTop $adpSub $null "Description: $($st.Description)`nInterface: $($st.Name)`nMAC: $($st.Mac)`nGUID: $($st.Guid)"
+
+    # IP / gateway / DNS of this adapter (full detail on hover or click)
+    $ip = Get-IpInfo $script:CurrentGuid
+    if ($ip -and $ip.Ip) {
+        $gwT = $(if ($ip.Gateway) { $ip.Gateway } else { 'none' }); $dnsT = $(if ($ip.Dns) { $ip.Dns } else { 'none' })
+        Set-Card $ui.CardIp "$($ip.Ip)/$($ip.Prefix)" "GW $gwT   ·   DNS $dnsT" $null "IP: $($ip.Ip)`nMask: $($ip.Mask) (/$($ip.Prefix))`nGateway: $gwT`nDNS: $dnsT"
+    } else {
+        Set-Card $ui.CardIp 'No IPv4 address' ''
+    }
+
     if ($script:Running -and $script:WlanLog) {
         try {
-            $script:WlanLog.WriteLine((Join-Csv @($now, $st.Name, $st.Description, $st.Guid, $st.Mac, $st.State, $st.Ssid, $st.Bssid, $st.NetworkType, $st.RadioType, $st.Auth, $st.Cipher, $st.Mode, $st.Band, $st.Channel, $st.RxMbps, $st.TxMbps, $st.SignalPct, $st.EstDbm, $st.Profile)))
+            $script:WlanLog.WriteLine((Join-Csv @($now, $st.Name, $st.Description, $st.Guid, $st.Mac, $st.State, $st.Ssid, $st.Bssid, $st.NetworkType, $st.RadioType, $st.Auth, $st.Cipher, $st.Mode, $st.Band, $st.Channel, $st.RxMbps, $st.TxMbps, $st.SignalPct, $st.EstDbm, $(if ($st.DbmReal) { 'measured' } else { 'estimated' }), $st.Profile)))
             $script:LogRows++
             if (($script:LogRows % 5) -eq 1) { Update-LogInfo }
         } catch { Set-StatusText "Log write failed: $($_.Exception.Message)" $true }
     }
+
+    try { Update-Airtime } catch { Set-StatusText "Airtime error: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))" $true }
 
     Update-StatsList
     Update-TargetList
@@ -1402,7 +1636,7 @@ function Update-Spectrum {
         $n6 = @($list | Where-Object { $_.BandNum -eq 6.0 }).Count
         $suffix = ''
         if ($enrichMsg) { $suffix = "  ·  width/utilization unavailable ($enrichMsg)" }
-        Set-SpecInfo (("Updated {0:HH:mm:ss}  ·  {1} APs  (2.4 GHz: {2}  ·  5 GHz: {3}  ·  6 GHz: {4})" -f $script:SpectrumAt, $list.Count, $n24, $n5, $n6) + $suffix) ($enrichMsg -ne '')
+        Set-SpecInfo (("Updated {0:HH:mm:ss} UTC  ·  {1} APs  (2.4 GHz: {2}  ·  5 GHz: {3}  ·  6 GHz: {4})" -f $script:SpectrumAt.ToUniversalTime(), $list.Count, $n24, $n5, $n6) + $suffix) ($enrichMsg -ne '')
     } else {
         Set-SpecInfo $msg $true
     }
@@ -1664,7 +1898,7 @@ function Update-ThresholdCards {
     $ui = $script:ui; $C = $script:C; $st = $script:Wlan
     if (-not $st -or -not $st.Connected) { return }
     $okSig = ($null -ne $st.EstDbm -and $st.EstDbm -ge $script:S.SignalThreshold)
-    $sigSub = $(if ($okSig) { "$($st.SignalPct)%  ·  est.  ·  OK (min $($script:S.SignalThreshold) dBm)" } else { "$($st.SignalPct)%  ·  est.  ·  below $($script:S.SignalThreshold) dBm" })
+    $sigSub = $(if ($okSig) { "$($st.SignalPct)%  ·  $(if ($st.DbmReal) { 'live' } else { 'est.' })  ·  OK (min $($script:S.SignalThreshold) dBm)" } else { "$($st.SignalPct)%  ·  $(if ($st.DbmReal) { 'live' } else { 'est.' })  ·  below $($script:S.SignalThreshold) dBm" })
     Set-Card $ui.CardSig "$($st.EstDbm) dBm" $sigSub $(if ($okSig) { $C.Good } else { $C.Bad })
     foreach ($pair in @(@($ui.CardTx, $st.TxMbps), @($ui.CardRx, $st.RxMbps))) {
         $v = $pair[1]
@@ -1676,12 +1910,53 @@ function Update-ThresholdCards {
     }
 }
 
+# Sample channel utilization / client count / RSSI of the CONNECTED AP every 5 s (runs from the WLAN timer
+# while monitoring, whichever page is showing). Reads the driver's cached BSS list for just that BSSID,
+# so it is cheap. The values only change when Windows refreshes its scan data; see the option on the
+# Airtime page to request a fresh scan every 30 s.
+function Update-Airtime {
+    $now = [datetime]::Now
+    $st = $script:Wlan
+    # Sample right away after a roam instead of waiting for the next 5 s tick
+    $roamed = ($st -and $st.Connected -and $script:AirLast -and ("$($st.Bssid)".ToLowerInvariant() -ne $script:AirLast.Bssid))
+    if ($now -lt $script:AirNext -and -not $roamed) { return }
+    $script:AirNext = $now.AddSeconds(5)
+    if (-not $st -or -not $st.Connected -or -not $st.Bssid) {
+        $script:AirStatus = 'Not connected to a Wi-Fi network.'
+        if ($script:ui) { $script:ui.AirGraph.Invalidate() }
+        return
+    }
+    $bssid = "$($st.Bssid)".ToLowerInvariant()
+    if ($script:S.AirScan -and $now -ge $script:AirScanNext) {
+        $script:AirScanNext = $now.AddSeconds(30)
+        [void](Invoke-WlanScan)   # best effort; Windows may throttle it
+    }
+    $en = Get-BssEnrichment -OnlyBssid $bssid
+    $inf = $en.Map[$bssid]
+    if (-not $inf) {
+        $script:AirStatus = $(if ($en.Error -and $en.Map.Count -eq 0) { "Could not read AP data from the driver ($($en.Error))." } else { 'The connected AP is not in the driver''s BSS list yet.' })
+        if ($script:ui) { $script:ui.AirGraph.Invalidate() }
+        return
+    }
+    $s = [pscustomobject]@{ T = $now; Bssid = $bssid; Ssid = $st.Ssid; Channel = $st.Channel; Util = $inf.Util; Stations = $inf.Stations; Rssi = $inf.Rssi }
+    $script:AirHist.Add($s)
+    $script:AirLast = $s
+    $script:AirStatus = ''
+    $cut = $now.AddMinutes(-31)
+    while ($script:AirHist.Count -gt 0 -and $script:AirHist[0].T -lt $cut) { $script:AirHist.RemoveAt(0) }
+    if ($script:Running -and $script:AirLog) {
+        try { $script:AirLog.WriteLine((Join-Csv @($now, $st.Ssid, $bssid, $st.Band, $st.Channel, $inf.Util, $inf.Stations, $inf.Rssi))) }
+        catch { Set-StatusText "Airtime log write failed: $($_.Exception.Message)" $true }
+    }
+    if ($script:ui) { $script:ui.AirGraph.Invalidate() }
+}
+
 $script:LogRows = 0
 function Update-LogInfo {
     $ui = $script:ui
     if (-not $ui.LogInfo) { return }
     if ($script:WlanLog) {
-        $ui.LogInfo.Text = "● Logging: $($script:LogRows) WLAN rows written`n$($script:WlanLogPath)`n$($script:PingLogPath)"
+        $ui.LogInfo.Text = "● Logging: $($script:LogRows) WLAN rows written`n$($script:WlanLogPath)`n$($script:PingLogPath)`n$($script:AirLogPath)"
         $ui.LogInfo.ForeColor = $script:C.Good
     } elseif ($script:S.LogEnabled) {
         $ui.LogInfo.Text = 'Logging is on but monitoring is stopped; press Start to begin writing.'
@@ -1701,8 +1976,9 @@ function Switch-Monitor {
         $script:Running = $true
         $ui.Start.Text = 'Stop'; $ui.Start.BackColor = $C.Bad
         $script:PingTimer.Start(); $script:WlanTimer.Start()
-        Set-StatusText ("Monitoring since {0:HH:mm:ss}{1}" -f [datetime]::Now, $(if ($script:WlanLog) { "  ·  logging to $($script:WlanLogPath)" } else { '' }))
+        Set-StatusText ("Monitoring since {0:HH:mm:ss} UTC{1}" -f [datetime]::UtcNow, $(if ($script:WlanLog) { "  ·  logging to $($script:WlanLogPath)" } else { '' }))
         $script:LogRows = 0
+        $script:AirNext = [datetime]::MinValue
         Update-Wlan
         Export-Settings
         Update-LogInfo
@@ -1762,7 +2038,7 @@ function Draw-Graph {
     for ($i = 0; $i -le 4; $i++) {
         $x = $ml + $pw * $i / 4.0
         $tm = $t0.AddSeconds($win * $i / 4.0)
-        $lbl = $tm.ToString('HH:mm:ss', $script:Inv)
+        $lbl = $tm.ToUniversalTime().ToString('HH:mm:ss', $script:Inv) + 'Z'
         $sz = $g.MeasureString($lbl, $fn.Small)
         $g.DrawString($lbl, $fn.Small, $gd.Muted, [single]([math]::Min($w - $sz.Width, [math]::Max(0, $x - $sz.Width / 2))), [single]($mt + $ph + 6))
     }
@@ -1862,7 +2138,7 @@ function Draw-Graph {
         $g.DrawLine($gd.Hover, $hx, $mt, $hx, $mt + $ph)
         $at = $t0.AddSeconds(($hx - $ml) / $xs)
         $lines = New-Object System.Collections.Generic.List[object]
-        $lines.Add(@($at.ToString('HH:mm:ss', $script:Inv), $gd.Text))
+        $lines.Add(@(($at.ToUniversalTime().ToString('HH:mm:ss', $script:Inv) + ' UTC'), $gd.Text))
         $tol = [math]::Max(2.0, $cfg.PingIntervalMs * 1.5 / 1000.0)
         foreach ($t in $script:Targets) {
             $best = $null; $bd = [double]::MaxValue
@@ -1892,8 +2168,241 @@ function Draw-Graph {
 }
 
 # --------------------------------------------------------------------------------------
+# Airtime graph: channel utilization (left, %) and client count (right) of the connected AP
+# --------------------------------------------------------------------------------------
+function Draw-Airtime {
+    param([System.Drawing.Graphics]$g, [int]$w, [int]$h)
+    $C = $script:C; $cfg = $script:S; $gd = $script:Gdi; $fn = $script:Fonts
+    $k = $g.DpiX / 96.0
+    $g.SmoothingMode = 'AntiAlias'
+    $g.TextRenderingHint = 'ClearTypeGridFit'
+    $g.Clear($C.Bg)
+
+    $ml = [int](52 * $k); $mr = [int](52 * $k)
+    $mt = [int](48 * $k); $mb = [int](28 * $k)
+    $pw = $w - $ml - $mr; $ph = $h - $mt - $mb
+    if ($pw -lt 80 -or $ph -lt 60) { return }
+
+    $now = [datetime]::Now
+    $win = [double]($cfg.WindowMinutes * 60)
+    $t0 = $now.AddSeconds(-$win)
+    $xs = $pw / $win
+
+    # Clients axis: smallest "nice" maximum that fits the data in the window
+    $cmax = 5
+    $anyUtil = $false; $anySta = $false; $inWin = 0
+    foreach ($r in $script:AirHist) {
+        if ($r.T -lt $t0) { continue }
+        $inWin++
+        if ($null -ne $r.Util) { $anyUtil = $true }
+        if ($null -ne $r.Stations) { $anySta = $true; if ($r.Stations -gt $cmax) { $cmax = $r.Stations } }
+    }
+    $cmax = (5, 10, 20, 50, 100, 200, 500, 1000, 5000 | Where-Object { $_ -ge $cmax } | Select-Object -First 1)
+    if (-not $cmax) { $cmax = 5000 }
+
+    # Grid and axis labels
+    for ($i = 0; $i -le 4; $i++) {
+        $y = $mt + $ph - ($ph * $i / 4.0)
+        $g.DrawLine($gd.Grid, $ml, [single]$y, $ml + $pw, [single]$y)
+        $lbl = '{0}%' -f (25 * $i)
+        $sz = $g.MeasureString($lbl, $fn.Small)
+        $g.DrawString($lbl, $fn.Small, $gd.Muted, [single]($ml - $sz.Width - 4), [single]($y - $sz.Height / 2))
+        $g.DrawString(('{0:0.#}' -f ($cmax * $i / 4.0)), $fn.Small, $gd.Muted, [single]($ml + $pw + 4), [single]($y - $sz.Height / 2))
+    }
+    for ($i = 0; $i -le 4; $i++) {
+        $x = $ml + $pw * $i / 4.0
+        $lbl = $t0.AddSeconds($win * $i / 4.0).ToUniversalTime().ToString('HH:mm:ss', $script:Inv) + 'Z'
+        $sz = $g.MeasureString($lbl, $fn.Small)
+        $g.DrawString($lbl, $fn.Small, $gd.Muted, [single]([math]::Min($w - $sz.Width, [math]::Max(0, $x - $sz.Width / 2))), [single]($mt + $ph + 6))
+    }
+
+    # Header: which AP, and the latest values
+    $last = $script:AirLast
+    if ($last) {
+        $apTxt = '{0}  ·  {1}  ·  Ch {2}' -f $last.Ssid, $last.Bssid, $last.Channel
+        $g.DrawString($apTxt, $fn.Bold, $gd.Text, [single](4 * $k), [single](2 * $k))
+        $uTxt = $(if ($null -ne $last.Util) { "Channel utilization $($last.Util)%" } else { 'Channel utilization: not advertised' })
+        $cTxt = $(if ($null -ne $last.Stations) { "Clients $($last.Stations)" } else { 'Clients: not advertised' })
+        $age = [int]($now - $last.T).TotalSeconds
+        $lx = 4 * $k; $ly = 24 * $k
+        $g.FillRectangle($gd.WarnB, [single]$lx, [single]($ly + 4 * $k), [single](9 * $k), [single](9 * $k))
+        $g.DrawString("$uTxt (left axis)", $fn.Small, $gd.Text, [single]($lx + 13 * $k), [single]$ly)
+        $lx += 13 * $k + $g.MeasureString("$uTxt (left axis)", $fn.Small).Width + 16 * $k
+        $g.FillRectangle($gd.AccentB, [single]$lx, [single]($ly + 4 * $k), [single](9 * $k), [single](9 * $k))
+        $g.DrawString("$cTxt (right axis)", $fn.Small, $gd.Text, [single]($lx + 13 * $k), [single]$ly)
+        $lx += 13 * $k + $g.MeasureString("$cTxt (right axis)", $fn.Small).Width + 16 * $k
+        $g.DrawString("updated ${age}s ago", $fn.Small, $gd.Muted, [single]$lx, [single]$ly)
+    }
+
+    # Empty / error states
+    $msg = ''
+    if ($inWin -eq 0) {
+        if ($script:AirStatus) { $msg = $script:AirStatus }
+        elseif ($script:Running) { $msg = 'Waiting for data…' }
+        else { $msg = 'Press Start to begin monitoring' }
+    } elseif (-not $anyUtil -and -not $anySta) {
+        $msg = 'The connected AP does not advertise channel utilization or client count.'
+    }
+    if ($msg) {
+        $sz = $g.MeasureString($msg, $fn.Big)
+        $g.DrawString($msg, $fn.Big, $gd.Muted, [single]([math]::Max(0, $ml + ($pw - $sz.Width) / 2)), [single]($mt + ($ph - $sz.Height) / 2))
+        if ($inWin -eq 0) { return }
+    }
+
+    $g.SetClip([System.Drawing.RectangleF]::new($ml, $mt, $pw, $ph))
+
+    # Mark where the connected BSSID changed (roam)
+    $prevB = $null
+    foreach ($r in $script:AirHist) {
+        if ($r.T -lt $t0) { continue }
+        if ($null -ne $prevB -and $r.Bssid -ne $prevB) {
+            $x = [single]($ml + ($r.T - $t0).TotalSeconds * $xs)
+            $g.DrawLine($gd.Roam, $x, $mt, $x, $mt + $ph)
+        }
+        $prevB = $r.Bssid
+    }
+
+    # One line per series; a gap of more than 20 s (or a missing value) breaks the line
+    foreach ($series in @(@('Util', 100.0, $gd.AirUtil, $gd.WarnB), @('Stations', [double]$cmax, $gd.AirSta, $gd.AccentB))) {
+        $prop = $series[0]; $smax = $series[1]; $pen = $series[2]; $brush = $series[3]
+        $seg = New-Object System.Collections.Generic.List[System.Drawing.PointF]
+        $prevT = $null
+        foreach ($r in $script:AirHist) {
+            if ($r.T -lt $t0) { continue }
+            $v = $r.$prop
+            if ($null -eq $v -or ($null -ne $prevT -and ($r.T - $prevT).TotalSeconds -gt 20)) {
+                if ($seg.Count -gt 1) { $g.DrawLines($pen, $seg.ToArray()) }
+                elseif ($seg.Count -eq 1) { $g.FillEllipse($brush, $seg[0].X - 2, $seg[0].Y - 2, 4, 4) }
+                $seg.Clear()
+                if ($null -eq $v) { $prevT = $null; continue }
+            }
+            $px = [single]($ml + ($r.T - $t0).TotalSeconds * $xs)
+            $py = [single]($mt + $ph - ([math]::Min([double]$v, $smax) / $smax) * $ph)
+            $seg.Add([System.Drawing.PointF]::new($px, $py))
+            $prevT = $r.T
+        }
+        if ($seg.Count -gt 1) { $g.DrawLines($pen, $seg.ToArray()) }
+        elseif ($seg.Count -eq 1) { $g.FillEllipse($brush, $seg[0].X - 2, $seg[0].Y - 2, 4, 4) }
+    }
+    $g.ResetClip()
+
+    # Hover readout: nearest sample to the mouse
+    if ($null -ne $script:AirHoverX -and $script:AirHoverX -ge $ml -and $script:AirHoverX -le ($ml + $pw)) {
+        $hx = [single]$script:AirHoverX
+        $g.DrawLine($gd.Hover, $hx, $mt, $hx, $mt + $ph)
+        $at = $t0.AddSeconds(($hx - $ml) / $xs)
+        $best = $null; $bd = [double]::MaxValue
+        foreach ($r in $script:AirHist) { $d = [math]::Abs(($r.T - $at).TotalSeconds); if ($d -lt $bd) { $bd = $d; $best = $r } }
+        $lines = New-Object System.Collections.Generic.List[string]
+        $lines.Add(($at.ToUniversalTime().ToString('HH:mm:ss', $script:Inv) + ' UTC'))
+        if ($best -and $bd -le 10) {
+            $lines.Add($(if ($null -ne $best.Util) { "Channel utilization: $($best.Util)%" } else { 'Channel utilization: –' }))
+            $lines.Add($(if ($null -ne $best.Stations) { "Clients: $($best.Stations)" } else { 'Clients: –' }))
+            if ($null -ne $best.Rssi) { $lines.Add("Signal: $($best.Rssi) dBm") }
+            $lines.Add("$($best.Ssid)  ·  $($best.Bssid)  ·  Ch $($best.Channel)")
+        }
+        $tw = 0.0; $th = 0.0
+        foreach ($ln in $lines) { $sz = $g.MeasureString($ln, $fn.Body); $tw = [math]::Max($tw, $sz.Width); $th += $sz.Height }
+        $bx = $hx + 12 * $k; if (($bx + $tw + 12) -gt $w) { $bx = $hx - $tw - 20 * $k }
+        $by = $mt + 8 * $k
+        $g.FillRectangle($gd.TipBg, [single]$bx, [single]$by, [single]($tw + 12), [single]($th + 8))
+        $g.DrawRectangle($gd.TipPen, [single]$bx, [single]$by, [single]($tw + 12), [single]($th + 8))
+        $yy = $by + 4
+        foreach ($ln in $lines) { $g.DrawString($ln, $fn.Body, $gd.Text, [single]($bx + 6), [single]$yy); $yy += $g.MeasureString($ln, $fn.Body).Height }
+    }
+}
+
+# --------------------------------------------------------------------------------------
+# Headless mode (-Headless): same monitoring and logging, no window
+# --------------------------------------------------------------------------------------
+function Update-WlanHeadless {
+    param([string]$IfName)
+    $now = [datetime]::Now
+    # Get-WlanInterfaces returns a List; do not wrap it in @() (that nests the list)
+    try { $ifs = Get-WlanInterfaces } catch { Set-StatusText "netsh failed: $($_.Exception.Message)" $true; return }
+    $h = $null
+    if ($ifs.Count -gt 0) {
+        if ($IfName) { $h = $ifs | Where-Object { (Get-Field $_ @('Name')) -eq $IfName } | Select-Object -First 1 }
+        if (-not $h) { $h = $ifs[0] }
+    }
+    if (-not $h) { $script:Wlan = $null; return }
+    $st = ConvertTo-WlanState $h
+    Set-LiveSignal $st
+    $script:Wlan = $st
+    $script:CurrentGuid = $st.Guid.Trim('{', '}')
+
+    if ($st.Connected -and $st.Bssid) {
+        if ($script:LastBssid -and ($script:LastBssid -ine $st.Bssid)) {
+            Set-StatusText "Roam: $($script:LastBssid) -> $($st.Bssid)  (Ch $($st.Channel))"
+        }
+        $script:LastBssid = $st.Bssid
+    }
+    if ($script:WlanLog) {
+        try {
+            $script:WlanLog.WriteLine((Join-Csv @($now, $st.Name, $st.Description, $st.Guid, $st.Mac, $st.State, $st.Ssid, $st.Bssid, $st.NetworkType, $st.RadioType, $st.Auth, $st.Cipher, $st.Mode, $st.Band, $st.Channel, $st.RxMbps, $st.TxMbps, $st.SignalPct, $st.EstDbm, $(if ($st.DbmReal) { 'measured' } else { 'estimated' }), $st.Profile)))
+            $script:LogRows++
+        } catch { Set-StatusText "Log write failed: $($_.Exception.Message)" $true }
+    }
+    try { Update-Airtime } catch { Set-StatusText "Airtime error: $($_.Exception.Message)" $true }
+}
+
+function Start-Headless {
+    param([int]$Minutes, [string]$Folder, [string]$IfName)
+    $script:ui = $null
+    $script:S = Import-Settings
+    if ($Folder) { $script:S.LogFolder = $Folder }
+    foreach ($t in $script:S.Targets) { [void](Add-PingTarget -Name $t.Name -HostName $t.Host) }
+    for ($i = 0; $i -lt $script:S.Targets.Count -and $i -lt $script:Targets.Count; $i++) { $script:Targets[$i].Enabled = [bool]$script:S.Targets[$i].Enabled }
+
+    try { Open-Logs } catch { Write-Error "Cannot open log files in '$($script:S.LogFolder)': $($_.Exception.Message)"; return }
+    $script:Running = $true
+    $script:LogRows = 0
+    $started = [datetime]::Now
+    $end = $(if ($Minutes -gt 0) { $started.AddMinutes($Minutes) } else { [datetime]::MaxValue })
+    Write-Host "WLANMon $($script:AppVersion) running headless. Press Ctrl+C to stop$(if ($Minutes -gt 0) { " (or wait $Minutes min)" })."
+    Write-Host "  WLAN log:    $($script:WlanLogPath)"
+    Write-Host "  Ping log:    $($script:PingLogPath)"
+    Write-Host "  Airtime log: $($script:AirLogPath)"
+    Write-Host "  Targets:     $((@($script:Targets | Where-Object { $_.Enabled } | ForEach-Object { $_.Name })) -join ', ')"
+
+    $nextWlan = [datetime]::MinValue
+    $nextSummary = $started.AddSeconds(60)
+    try {
+        while ([datetime]::Now -lt $end) {
+            $now = [datetime]::Now
+            try { Invoke-PingTick } catch { Set-StatusText "Ping error: $($_.Exception.Message)" $true }
+            if ($now -ge $nextWlan) {
+                $nextWlan = $now.AddSeconds(1)
+                try { Update-WlanHeadless -IfName $IfName } catch { Set-StatusText "WLAN update error: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))" $true }
+            }
+            if ($now -ge $nextSummary) {
+                $nextSummary = $now.AddSeconds(60)
+                $parts = foreach ($t in $script:Targets) {
+                    if (-not $t.Enabled) { continue }
+                    $s = Get-TargetStats $t $now.AddMinutes(-1)
+                    $avg = $(if ($null -ne $s.Avg) { '{0:0.#} ms' -f $s.Avg } else { '-' })
+                    '{0} {1}, {2:0.#}% loss' -f $t.Name, $avg, $(if ($null -ne $s.LossPc) { $s.LossPc } else { 0 })
+                }
+                $air = $(if ($script:AirLast) { "  |  airtime: util $(if ($null -ne $script:AirLast.Util) { "$($script:AirLast.Util)%" } else { '-' }), clients $(if ($null -ne $script:AirLast.Stations) { $script:AirLast.Stations } else { '-' })" } else { '' })
+                Set-StatusText ("last 1 min: " + ($parts -join '  |  ') + $air + "  |  $($script:LogRows) WLAN rows")
+            }
+            Start-Sleep -Milliseconds 250
+        }
+    } finally {
+        $script:Running = $false
+        Close-Logs
+        foreach ($t in $script:Targets.ToArray()) { Remove-TargetObject $t }
+        Write-Host "Stopped after $([int]([datetime]::Now - $started).TotalMinutes) min; logs closed."
+    }
+}
+
+# --------------------------------------------------------------------------------------
 # Go
 # --------------------------------------------------------------------------------------
+if ($Headless) {
+    Start-Headless -Minutes $Minutes -Folder $LogFolder -IfName $Interface
+    return
+}
 Build-UI
 $prevCtrlC = $null
 try { $prevCtrlC = [Console]::TreatControlCAsInput; [Console]::TreatControlCAsInput = $true } catch { }
