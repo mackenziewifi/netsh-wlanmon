@@ -65,8 +65,8 @@ Every time your BSSID changes it records the time, the old and new BSSID, the ch
 - **Interval**, **Timeout**, **Packet size** and **Latency limit** apply to all targets and take effect immediately.
 
 ### Settings
-- **Minimum signal (dBm)** and **Minimum data rate (Mbps):** the thresholds that turn the cards red.
-- **Logging:** tick the box to write CSV files while monitoring is running, choose the folder and a file name prefix, and use **Open log folder** to find them. By default logs go to `Documents\WLANMon`.
+- **Minimum signal (dBm)** and **Minimum data rate (Mbps):** the thresholds that turn the cards red. They apply immediately. The minimum signal is also drawn on the live graph as a dashed red line on the right (dBm) axis.
+- **Logging:** off by default. Tick the box to write CSV files while monitoring is running, choose the folder and a file name prefix, and use **Open log folder** to find them. By default logs go to `Documents\WLANMon`. A line under the buttons shows whether logging is active, how many rows have been written and the two file paths.
   - `<prefix>-<timestamp>.csv` holds one WLAN row per second.
   - `<prefix>-ping-<timestamp>.csv` holds one row per ping result.
   - Both are UTF-8 with BOM, so they open correctly in Excel.

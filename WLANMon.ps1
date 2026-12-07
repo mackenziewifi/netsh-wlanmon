@@ -788,6 +788,7 @@ function Build-UI {
         Thresh = New-Object System.Drawing.Pen($C.Warn, 1)
         Roam   = New-Object System.Drawing.Pen($C.Roam, 1)
         Rssi   = New-Object System.Drawing.Pen($C.Rssi, 1.5)
+        SigMin = New-Object System.Drawing.Pen($C.Bad, 1)
         Loss   = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(90, $C.Bad), 1)
         LossB  = New-Object System.Drawing.SolidBrush($C.Bad)
         TipBg  = New-Object System.Drawing.SolidBrush((Get-Color '#1F2430'))
@@ -1042,7 +1043,8 @@ function Build-UI {
     $y = 16
     $addRow = {
         param($label, $ctl, $x2 = 220)
-        $sp.Controls.Add((New-Lbl $label $script:Fonts.Body $script:C.Muted @{ Location = (New-Object System.Drawing.Point(16, ($y + 3))); Size = (New-Object System.Drawing.Size(190, 20)) }))
+        # An empty label would sit on top of the control (first added = top of z-order) and hide it
+        if ($label) { $sp.Controls.Add((New-Lbl $label $script:Fonts.Body $script:C.Muted @{ Location = (New-Object System.Drawing.Point(16, ($y + 3))); Size = (New-Object System.Drawing.Size(190, 20)) })) }
         $ctl.Location = New-Object System.Drawing.Point($x2, $y)
         $sp.Controls.Add($ctl)
     }
@@ -1050,13 +1052,20 @@ function Build-UI {
     $ui.NumSignal.Minimum = -100; $ui.NumSignal.Maximum = -30
     $ui.NumSignal.Value = [math]::Min(-30, [math]::Max(-100, [int]$script:S.SignalThreshold))
     Set-DarkInput $ui.NumSignal
-    $ui.NumSignal.Add_ValueChanged({ $script:S.SignalThreshold = [int]$script:ui.NumSignal.Value })
+    $ui.NumSignal.Add_ValueChanged({
+            $script:S.SignalThreshold = [int]$script:ui.NumSignal.Value
+            try { Update-ThresholdCards } catch { }
+            $script:ui.Graph.Invalidate()
+        })
     & $addRow 'Minimum signal (dBm)' $ui.NumSignal; $y += 36
     $ui.NumRate = New-Ctl NumericUpDown @{ Width = 90 }
     $ui.NumRate.Minimum = 0; $ui.NumRate.Maximum = 10000
     $ui.NumRate.Value = [math]::Min(10000, [math]::Max(0, [int]$script:S.RateThreshold))
     Set-DarkInput $ui.NumRate
-    $ui.NumRate.Add_ValueChanged({ $script:S.RateThreshold = [int]$script:ui.NumRate.Value })
+    $ui.NumRate.Add_ValueChanged({
+            $script:S.RateThreshold = [int]$script:ui.NumRate.Value
+            try { Update-ThresholdCards } catch { }
+        })
     & $addRow 'Minimum data rate (Mbps)' $ui.NumRate; $y += 36
     $sp.Controls.Add((New-Lbl 'Logging' $script:Fonts.Bold $C.Text @{ Location = (New-Object System.Drawing.Point(16, ($y + 8))); Size = (New-Object System.Drawing.Size(200, 20)) })); $y += 36
     $ui.ChkLog = New-Ctl CheckBox @{ Text = 'Write WLAN and ping results to CSV while monitoring'; Checked = [bool]$script:S.LogEnabled; ForeColor = $C.Text; AutoSize = $true }
@@ -1068,15 +1077,23 @@ function Build-UI {
     $ui.LogName = New-Ctl TextBox @{ Text = $script:S.LogName; Width = 220 }
     Set-DarkInput $ui.LogName
     & $addRow 'File name prefix' $ui.LogName; $y += 36
-    $ui.OpenLogs = New-FlatButton 'Open log folder' 130; $ui.OpenLogs.Location = New-Object System.Drawing.Point(220, $y); $sp.Controls.Add($ui.OpenLogs); $y += 48
+    $ui.OpenLogs = New-FlatButton 'Open log folder' 130; $ui.OpenLogs.Location = New-Object System.Drawing.Point(220, $y); $sp.Controls.Add($ui.OpenLogs); $y += 40
+    $ui.LogInfo = New-Lbl 'Logging off' $script:Fonts.Small $C.Muted @{ Location = (New-Object System.Drawing.Point(16, $y)); Size = (New-Object System.Drawing.Size(760, 36)); AutoEllipsis = $false }
+    $sp.Controls.Add($ui.LogInfo); $y += 44
     $sp.Controls.Add((New-Lbl ("Settings are saved to $($script:SettingsPath)`nLogs contain SSIDs, BSSIDs and MAC addresses; handle them as Internal data and do not commit them to source control.`ndBm is an estimate derived from Windows' signal percentage.") $script:Fonts.Small $C.Muted @{ Location = (New-Object System.Drawing.Point(16, $y)); Size = (New-Object System.Drawing.Size(760, 56)); AutoEllipsis = $false }))
 
     $ui.ChkLog.Add_CheckedChanged({
             $script:S.LogEnabled = $script:ui.ChkLog.Checked
             if ($script:Running) {
-                if ($script:S.LogEnabled) { try { Open-Logs } catch { $script:ui.ChkLog.Checked = $false; Set-StatusText "Cannot open log: $($_.Exception.Message)" $true } }
-                else { Close-Logs }
+                if ($script:S.LogEnabled) {
+                    try { Open-Logs; Set-StatusText "Logging to $($script:WlanLogPath)" }
+                    catch { $script:ui.ChkLog.Checked = $false; Set-StatusText "Cannot open log: $($_.Exception.Message)" $true }
+                }
+                else { Close-Logs; Set-StatusText 'Logging stopped' }
+            } else {
+                Set-StatusText $(if ($script:S.LogEnabled) { 'Logging is on; files are created when monitoring is running.' } else { 'Logging off' })
             }
+            Update-LogInfo
         })
     $ui.LogFolder.Add_TextChanged({ $script:S.LogFolder = $script:ui.LogFolder.Text.Trim() })
     $ui.LogName.Add_TextChanged({ $script:S.LogName = $script:ui.LogName.Text.Trim() })
@@ -1276,19 +1293,9 @@ function Update-WlanCore {
     if ($st.Connected) {
         Set-Pill '● Connected' $C.Good
         Set-Card $ui.CardNet $st.Ssid $st.Bssid
-        $okSig = ($null -ne $st.EstDbm -and $st.EstDbm -ge $script:S.SignalThreshold)
-        $sigSub = $(if ($okSig) { "$($st.SignalPct)%  ·  est.  ·  OK" } else { "$($st.SignalPct)%  ·  est.  ·  below $($script:S.SignalThreshold) dBm" })
-        Set-Card $ui.CardSig "$($st.EstDbm) dBm" $sigSub $(if ($okSig) { $C.Good } else { $C.Bad })
         $band = @($st.Band, $st.RadioType) | Where-Object { $_ }
         Set-Card $ui.CardChan "Ch $($st.Channel)" ($band -join '  ·  ')
-        foreach ($pair in @(@($ui.CardTx, $st.TxMbps), @($ui.CardRx, $st.RxMbps))) {
-            $v = $pair[1]
-            if ($null -eq $v) { Set-Card $pair[0] '–' '' }
-            else {
-                $ok = ($v -ge $script:S.RateThreshold)
-                Set-Card $pair[0] ('{0:0.#} Mbps' -f $v) $(if ($ok) { 'OK' } else { "below $($script:S.RateThreshold) Mbps" }) $(if ($ok) { $C.Good } else { $C.Bad })
-            }
-        }
+        Update-ThresholdCards
         Set-Card $ui.CardSec $st.Auth ((@($st.Cipher, $st.Mode) | Where-Object { $_ }) -join '  ·  ')
 
         # Roaming
@@ -1325,6 +1332,8 @@ function Update-WlanCore {
     if ($script:Running -and $script:WlanLog) {
         try {
             $script:WlanLog.WriteLine((Join-Csv @($now, $st.Name, $st.Description, $st.Guid, $st.Mac, $st.State, $st.Ssid, $st.Bssid, $st.NetworkType, $st.RadioType, $st.Auth, $st.Cipher, $st.Mode, $st.Band, $st.Channel, $st.RxMbps, $st.TxMbps, $st.SignalPct, $st.EstDbm, $st.Profile)))
+            $script:LogRows++
+            if (($script:LogRows % 5) -eq 1) { Update-LogInfo }
         } catch { Set-StatusText "Log write failed: $($_.Exception.Message)" $true }
     }
 
@@ -1650,6 +1659,39 @@ function Draw-Spectrum {
     }
 }
 
+# Signal / TX / RX cards use the thresholds from Settings; called on every poll and when a threshold changes.
+function Update-ThresholdCards {
+    $ui = $script:ui; $C = $script:C; $st = $script:Wlan
+    if (-not $st -or -not $st.Connected) { return }
+    $okSig = ($null -ne $st.EstDbm -and $st.EstDbm -ge $script:S.SignalThreshold)
+    $sigSub = $(if ($okSig) { "$($st.SignalPct)%  ·  est.  ·  OK (min $($script:S.SignalThreshold) dBm)" } else { "$($st.SignalPct)%  ·  est.  ·  below $($script:S.SignalThreshold) dBm" })
+    Set-Card $ui.CardSig "$($st.EstDbm) dBm" $sigSub $(if ($okSig) { $C.Good } else { $C.Bad })
+    foreach ($pair in @(@($ui.CardTx, $st.TxMbps), @($ui.CardRx, $st.RxMbps))) {
+        $v = $pair[1]
+        if ($null -eq $v) { Set-Card $pair[0] '–' '' }
+        else {
+            $ok = ($v -ge $script:S.RateThreshold)
+            Set-Card $pair[0] ('{0:0.#} Mbps' -f $v) $(if ($ok) { "OK (min $($script:S.RateThreshold) Mbps)" } else { "below $($script:S.RateThreshold) Mbps" }) $(if ($ok) { $C.Good } else { $C.Bad })
+        }
+    }
+}
+
+$script:LogRows = 0
+function Update-LogInfo {
+    $ui = $script:ui
+    if (-not $ui.LogInfo) { return }
+    if ($script:WlanLog) {
+        $ui.LogInfo.Text = "● Logging: $($script:LogRows) WLAN rows written`n$($script:WlanLogPath)`n$($script:PingLogPath)"
+        $ui.LogInfo.ForeColor = $script:C.Good
+    } elseif ($script:S.LogEnabled) {
+        $ui.LogInfo.Text = 'Logging is on but monitoring is stopped; press Start to begin writing.'
+        $ui.LogInfo.ForeColor = $script:C.Warn
+    } else {
+        $ui.LogInfo.Text = 'Logging off. Tick the box above to write CSV files.'
+        $ui.LogInfo.ForeColor = $script:C.Muted
+    }
+}
+
 function Switch-Monitor {
     $ui = $script:ui; $C = $script:C
     if (-not $script:Running) {
@@ -1660,12 +1702,15 @@ function Switch-Monitor {
         $ui.Start.Text = 'Stop'; $ui.Start.BackColor = $C.Bad
         $script:PingTimer.Start(); $script:WlanTimer.Start()
         Set-StatusText ("Monitoring since {0:HH:mm:ss}{1}" -f [datetime]::Now, $(if ($script:WlanLog) { "  ·  logging to $($script:WlanLogPath)" } else { '' }))
+        $script:LogRows = 0
         Update-Wlan
         Export-Settings
+        Update-LogInfo
     } else {
         $script:Running = $false
         $script:WlanTimer.Stop(); $script:PingTimer.Stop()
         Close-Logs
+        Update-LogInfo
         $ui.Start.Text = 'Start'; $ui.Start.BackColor = $C.Accent
         Set-StatusText 'Stopped'
     }
@@ -1755,6 +1800,14 @@ function Draw-Graph {
             $prevT = $r.T
         }
         if ($seg.Count -gt 1) { $g.DrawLines($gd.Rssi, $seg.ToArray()) }
+    }
+
+    # Minimum signal threshold (right axis): dashed red line; the signal trace dipping below it is a problem
+    if ($showRssi -and $cfg.SignalThreshold -ge -100 -and $cfg.SignalThreshold -le -30) {
+        $gd.SigMin.DashStyle = [System.Drawing.Drawing2D.DashStyle]::Dash
+        $y = [single]($mt + $ph - (($cfg.SignalThreshold + 100) / 70.0) * $ph)
+        $g.DrawLine($gd.SigMin, $ml, $y, $ml + $pw, $y)
+        $g.DrawString("min $($cfg.SignalThreshold) dBm", $fn.Small, $gd.Muted, [single]($ml + 6), [single]($y - 16))
     }
 
     # Latency threshold
