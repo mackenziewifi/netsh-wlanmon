@@ -575,7 +575,10 @@ $script:SpecCache = @{}
 $script:SpecSelected = ''        # BSSID selected in the table (highlighted on the charts)
 $script:SpecTipAp = $null        # AP under the mouse on the last paint (used for click-to-select)
 $script:SpecRebuilding = $false  # true while the table is being repopulated
-$script:SpecBurst = 0   # extra quick refreshes left after pressing Scan now
+$script:SpecSeen = @{}        # BSSID -> last time it was heard + its last details
+$script:SpecHoldSec = 120     # keep an AP in the list this long after it last appeared in a scan
+$script:SpecScanNext = [datetime]::MinValue   # next automatic scan request while the Spectrum page is open
+$script:SpecBurst = 0 # extra quick refreshes left after pressing Scan now
 $script:SpecBandOn = @{ '2.4 GHz' = $true; '5 GHz' = $true; '6 GHz' = $true }   # which band charts are shown
 $script:SpecColKeys = @('Connected', 'Ssid', 'Bssid', 'BandNum', 'Channel', 'Width', 'Dbm', 'SignalPct', 'Util', 'Stations', 'Radio', 'Auth')
 $script:SpecColBase = @('●', 'SSID', 'BSSID', 'Band', 'Channel', 'Width', 'Signal (dBm)', 'Signal %', 'Util %', 'Clients', 'Radio', 'Security')
@@ -1161,6 +1164,9 @@ function Build-UI {
         $stool.Controls.Add($cb)
         $bx += 80
     }
+    # Windows' own scan cache loses APs between scans (DFS 5 GHz channels especially), so ask for a scan every 10 s while this page is open
+    $ui.ChkSpecAuto = New-Ctl CheckBox @{ Text = 'Auto-scan every 10 s while this page is open'; Checked = $true; ForeColor = $C.Text; AutoSize = $true; Cursor = 'Hand'; Location = (New-Object System.Drawing.Point(($bx + 20), 38)) }
+    $stool.Controls.Add($ui.ChkSpecAuto)
 
     $ui.SpecList = New-Ctl ListView @{ Dock = 'Bottom'; Height = 170 }
     Set-DarkListView $ui.SpecList
@@ -1430,6 +1436,10 @@ function Build-UI {
     $script:SpecTimer = New-Object System.Windows.Forms.Timer; $script:SpecTimer.Interval = 1000
     $script:SpecTimer.Add_Tick({
             try {
+                if ($script:ui.Pages.Spectrum.Visible -and $script:ui.ChkSpecAuto.Checked -and [datetime]::Now -ge $script:SpecScanNext) {
+                    $script:SpecScanNext = [datetime]::Now.AddSeconds(10)
+                    [void](Invoke-WlanScan)   # best effort; Windows may throttle it
+                }
                 if ($script:ui.Pages.Spectrum.Visible -and [datetime]::Now -ge $script:SpectrumNext) { Update-Spectrum }
             } catch { Set-SpecInfo "Spectrum error: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))" $true }
         })
@@ -1754,6 +1764,25 @@ function Update-Spectrum {
             if ($added -gt 0) { $enrichNote = "  ·  +$added from driver list" }
         } catch { $enrichMsg = $_.Exception.Message }
     }
+    # Hold APs that dropped out of a scan for a while (shown dimmed with their age) instead of letting them flicker away
+    $nowT = [datetime]::Now
+    $fresh = @{}
+    foreach ($ap in $list) {
+        $ap | Add-Member -NotePropertyName AgeSec -NotePropertyValue 0 -Force
+        $fresh[$ap.Bssid] = $true
+        $script:SpecSeen[$ap.Bssid] = @{ Ap = $ap; Seen = $nowT }
+    }
+    $held = 0
+    foreach ($bk in @($script:SpecSeen.Keys)) {
+        if ($fresh.ContainsKey($bk)) { continue }
+        $age = ($nowT - $script:SpecSeen[$bk].Seen).TotalSeconds
+        if ($age -gt $script:SpecHoldSec) { $script:SpecSeen.Remove($bk); continue }
+        $old = $script:SpecSeen[$bk].Ap
+        $old.AgeSec = [int][math]::Round($age)
+        $list.Add($old)
+        $held++
+    }
+    if ($held -gt 0) { $enrichNote += "  ·  $held held (not heard in latest scan)" }
     if ($list.Count -gt 0) {
         $script:SpectrumAt = [datetime]::Now
         $n24 = @($list | Where-Object { $_.BandNum -eq 2.4 }).Count
@@ -1778,7 +1807,7 @@ function Update-SpectrumTable {
         [pscustomobject]@{
             Connected = ($a.Bssid -eq $conn); Ssid = $a.Ssid; Bssid = $a.Bssid; BandNum = $a.BandNum; BandText = $a.BandText
             Channel = $a.Channel; Dbm = $a.Dbm; SignalPct = $a.SignalPct; Radio = $a.Radio; Auth = $a.Auth
-            Width = $a.Width; Util = $a.Util; Stations = $a.Stations
+            Width = $a.Width; Util = $a.Util; Stations = $a.Stations; AgeSec = [int]$a.AgeSec
         }
     }
     $sorted = @($rows | Sort-Object -Property $script:SpecSortKey -Descending:$script:SpecSortDesc)
@@ -1794,9 +1823,10 @@ function Update-SpectrumTable {
             $wTxt = $(if ($r.Width) { "$($r.Width) MHz" } else { '–' })
             $uTxt = $(if ($null -ne $r.Util) { "$($r.Util)%" } else { '–' })
             $cTxt = $(if ($null -ne $r.Stations) { "$($r.Stations)" } else { '–' })
-            foreach ($txt in @($r.Ssid, $r.Bssid, $r.BandText, "$($r.Channel)", $wTxt, "$($r.Dbm) dBm", "$($r.SignalPct)%", $uTxt, $cTxt, $r.Radio, $r.Auth)) { [void]$it.SubItems.Add($txt) }
+            $ssidTxt = $(if ($r.AgeSec -gt 0) { "$($r.Ssid)  (last heard $($r.AgeSec)s ago)" } else { $r.Ssid })
+            foreach ($txt in @($ssidTxt, $r.Bssid, $r.BandText, "$($r.Channel)", $wTxt, "$($r.Dbm) dBm", "$($r.SignalPct)%", $uTxt, $cTxt, $r.Radio, $r.Auth)) { [void]$it.SubItems.Add($txt) }
             $it.Tag = $r.Bssid
-            $it.ForeColor = $(if ($r.Connected) { $C.Accent } else { $C.Text })
+            $it.ForeColor = $(if ($r.Connected) { $C.Accent } elseif ($r.AgeSec -gt 0) { $C.Muted } else { $C.Text })
             [void]$lv.Items.Add($it)
             if ($selected -and $r.Bssid -eq $selected) { $it.Selected = $true; $found = $true }
         }
@@ -1947,8 +1977,9 @@ function Draw-Spectrum {
                 $pts.Add([System.Drawing.PointF]::new([single]$xx, [single]$pt[1]))
             }
             $arr = $pts.ToArray()
-            $fillA = $(if ($isSel) { 150 } elseif ($isDim) { 15 } elseif ($isConn) { 110 } else { 55 })
-            $lineA = $(if ($isDim) { 70 } else { 235 })
+            $isOld = ([int]$ap.AgeSec -gt 0 -and -not $isSel)   # not heard in the latest scan: drawn faint
+            $fillA = $(if ($isSel) { 150 } elseif ($isDim) { 15 } elseif ($isOld) { 22 } elseif ($isConn) { 110 } else { 55 })
+            $lineA = $(if ($isDim) { 70 } elseif ($isOld) { 110 } else { 235 })
             $lineW = $(if ($isSel) { 2.5 } elseif ($isConn) { 3 } else { 1.5 })
             $g.FillPolygon((Get-SpecBrush $hex $fillA), $arr)
             if ($isSel) { $g.DrawPolygon((Get-SpecPen '#FFFFFF' 255 5), $arr) }   # white halo under the coloured outline
