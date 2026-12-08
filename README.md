@@ -53,6 +53,14 @@ A slim second row shows the **Wi-Fi adapter** (driver description, interface nam
 - The table underneath shows Last, Min, Avg, Max, Jitter, Loss and Samples for each target over the selected window.
 - **Highlight one target:** click its row in the table. The graph dims everything and redraws that target's line thick and on top, with its lost-ping markers. Tick **Show only the selected target** to hide the other targets completely instead (the latency scale still covers all targets). Press **Clear highlight** to go back to showing everything. The highlight is cleared if the table is rebuilt, for example when a DNS target is added or removed after a roam.
 
+### Airtime
+Graphs the **channel utilization** (left axis, %) and **connected client count** (right axis) of the access point you are connected to, over the same 1/5/15/30 minute window as the live graph. It samples every 5 seconds while monitoring is running, whichever page is showing.
+- The header shows the AP's SSID, BSSID and channel with the latest values. A purple dashed line marks where your BSSID changed (a roam). Hover the graph for the exact values at that moment.
+- These numbers come from the AP's own beacons (the BSS Load element), so they only appear if the AP advertises them. If it doesn't, the page says so.
+- Windows only updates this data when it rescans, which can be a minute or more when you are connected, so the lines may be flat for a while. Tick **Ask Windows for a fresh scan every 30 s** to request scans more often. Windows may throttle them, and some drivers briefly pause traffic during a scan, so it is off by default.
+- **Clear data** (here or on the Live graph page) empties the history.
+- With logging on, every sample is also written to the airtime CSV (see [Settings](#settings)).
+
 ### Spectrum
 Shows every access point your adapter can see, one chart each for 2.4, 5 and 6 GHz.
 - Each AP is a trapezoid on its channel. Its width is the AP's real channel width (20/40/80/160 MHz) and its height is its signal strength. APs with the same SSID share a colour. Your connected AP is drawn thicker and marked ● in the table.
@@ -67,14 +75,6 @@ Shows every access point your adapter can see, one chart each for 2.4, 5 and 6 G
 - Drag the thin bar between the charts and the table to give either one more room.
 - The table lists every AP; click a column header to sort. Columns: SSID, BSSID, Band, Channel, Width, Signal, Signal %, Util %, Clients, Radio, Security.
 - The page refreshes every 5 seconds while it is open. **Scan now** asks the driver for a fresh scan (the list is re-read three times at 4-second intervals, so new results appear within about 12 seconds). The list combines two sources: the `netsh` scan list and the driver's own BSS list. An AP that only the driver reports is still shown, with its security column blank, and the info line says how many were added ("+N from driver list"). **Auto-scan every 10 s while this page is open** (unticked by default) asks the adapter for a fresh scan every 10 seconds while you are on the Spectrum page, which keeps weak and DFS APs in Windows' list much better than waiting for its own scans. Scanning takes the radio off your AP's channel for a moment, so it can cause small latency spikes on the ping graph about every 10 seconds; the page itself carries a yellow warning line about this under the toolbar. Tick it only when you want the fuller Spectrum picture, and untick it while measuring latency. The setting is not saved, so it is off again after a restart. An AP that was heard before but is missing from the latest scan is kept for 2 minutes instead of vanishing: it is drawn faint, greyed in the table with "(last heard Ns ago)" next to its name, and counted in the info line as "held". After 2 minutes without being heard it is dropped. Some APs can be missing from a normal scan, especially weak ones and DFS or 6 GHz channels. Pressing **Scan now** a couple of times usually finds them.
-
-### Airtime
-Graphs the **channel utilization** (left axis, %) and **connected client count** (right axis) of the access point you are connected to, over the same 1/5/15/30 minute window as the live graph. It samples every 5 seconds while monitoring is running, whichever page is showing.
-- The header shows the AP's SSID, BSSID and channel with the latest values. A purple dashed line marks where your BSSID changed (a roam). Hover the graph for the exact values at that moment.
-- These numbers come from the AP's own beacons (the BSS Load element), so they only appear if the AP advertises them. If it doesn't, the page says so.
-- Windows only updates this data when it rescans, which can be a minute or more when you are connected, so the lines may be flat for a while. Tick **Ask Windows for a fresh scan every 30 s** to request scans more often. Windows may throttle them, and some drivers briefly pause traffic during a scan, so it is off by default.
-- **Clear data** (here or on the Live graph page) empties the history.
-- With logging on, every sample is also written to the airtime CSV (see [Settings](#settings)).
 
 ### Roaming log
 Every time your BSSID changes it records the time, the old and new BSSID, the channel, your signal before and after, and how long you were disconnected. Select rows and use **Copy selected**, or **Export CSV…** to save the list.

@@ -1073,7 +1073,7 @@ function Build-UI {
 
     # ---- Nav ----
     $nav = New-Ctl FlowLayoutPanel @{ Dock = 'Top'; Height = 38; BackColor = $C.Bg; Padding = (New-Pad 8 4 8 0) }
-    foreach ($n in @(@('Live', 'Live graph'), @('Spectrum', 'Spectrum'), @('Airtime', 'Airtime'), @('Roam', 'Roaming log'), @('Targets', 'Ping targets'), @('Settings', 'Settings'))) {
+    foreach ($n in @(@('Live', 'Live graph'), @('Airtime', 'Airtime'), @('Spectrum', 'Spectrum'), @('Roam', 'Roaming log'), @('Targets', 'Ping targets'), @('Settings', 'Settings'))) {
         $b = New-Ctl Button @{ Text = $n[1]; Width = 120; Height = 32; FlatStyle = 'Flat'; Cursor = 'Hand'; Font = $script:Fonts.Bold; BackColor = $C.Bg; ForeColor = $C.Muted; Tag = $n[0]; UseVisualStyleBackColor = $false }
         $b.FlatAppearance.BorderSize = 0
         $b.Add_Click({ param($s, $e) Show-Page $s.Tag })
