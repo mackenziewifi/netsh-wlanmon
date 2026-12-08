@@ -575,7 +575,8 @@ $script:SpecCache = @{}
 $script:SpecSelected = ''        # BSSID selected in the table (highlighted on the charts)
 $script:SpecTipAp = $null        # AP under the mouse on the last paint (used for click-to-select)
 $script:SpecRebuilding = $false  # true while the table is being repopulated
-$script:SpecSeen = @{}        # BSSID -> last time it was heard + its last details
+$script:LiveSel = $null       # name of the target highlighted on the Live graph (selected in the table below it)
+$script:SpecSeen = @{}       # BSSID -> last time it was heard + its last details
 $script:SpecHoldSec = 120     # keep an AP in the list this long after it last appeared in a scan
 $script:SpecScanNext = [datetime]::MinValue   # next automatic scan request while the Spectrum page is open
 $script:SpecBurst = 0 # extra quick refreshes left after pressing Scan now
@@ -1118,10 +1119,26 @@ function Build-UI {
             $script:AirHist.Clear(); $script:AirLast = $null; $script:ui.AirGraph.Invalidate()
             $script:ui.Graph.Invalidate()
         })
-    $tool.Controls.AddRange(@($ui.WinCombo, $ui.ChkRssi, $ui.ClearData))
+    # Highlight a target: click its row in the table below (the graph emphasises it and dims the rest)
+    $ui.ChkOnlySel = New-Ctl CheckBox @{ Text = 'Show only the selected target'; Checked = $false; ForeColor = $C.Text; AutoSize = $true; Cursor = 'Hand'; Location = (New-Object System.Drawing.Point(470, 10)) }
+    $ui.ChkOnlySel.Add_CheckedChanged({ $script:ui.Graph.Invalidate() })
+    $ui.ClearSel = New-FlatButton 'Clear highlight' 110
+    $ui.ClearSel.Height = 26
+    $ui.ClearSel.Location = New-Object System.Drawing.Point(700, 6)
+    $ui.ClearSel.Add_Click({ $script:LiveSel = $null; $script:ui.Stats.SelectedItems.Clear(); $script:ui.Graph.Invalidate() })
+    $tool.Controls.AddRange(@($ui.WinCombo, $ui.ChkRssi, $ui.ClearData, $ui.ChkOnlySel, $ui.ClearSel))
 
     $ui.Stats = New-Ctl ListView @{ Dock = 'Bottom'; Height = 130 }
     Set-DarkListView $ui.Stats
+    $ui.Stats.MultiSelect = $false; $ui.Stats.FullRowSelect = $true; $ui.Stats.HideSelection = $false
+    $ui.Stats.Add_SelectedIndexChanged({
+            try {
+                $lv = $script:ui.Stats
+                if ($lv.SelectedItems.Count -gt 0) { $script:LiveSel = [string]$lv.SelectedItems[0].Tag.Name }
+                else { $script:LiveSel = $null }
+                $script:ui.Graph.Invalidate()
+            } catch { }
+        })
     foreach ($col in @(@('Target', 150), @('Host', 150), @('Last', 80), @('Min', 70), @('Avg', 70), @('Max', 70), @('Jitter', 70), @('Loss', 70), @('Samples', 70))) {
         [void]$ui.Stats.Columns.Add($col[0], $col[1])
     }
@@ -2261,7 +2278,15 @@ function Draw-Graph {
 
     # Targets
     $baseY = $mt + $ph
+    # "Show only the selected target": name of the one to keep (nothing is filtered unless it matches a real target)
+    $onlyName = $null
+    try {
+        if ($script:LiveSel -and $script:ui.ChkOnlySel.Checked) {
+            foreach ($tx in $script:Targets) { if ($tx.Name -eq $script:LiveSel) { $onlyName = $script:LiveSel; break } }
+        }
+    } catch { $onlyName = $null }
     foreach ($t in $script:Targets) {
+        if ($onlyName -and $t.Name -ne $onlyName) { continue }
         $seg = New-Object System.Collections.Generic.List[System.Drawing.PointF]
         $flush = {
             if ($seg.Count -gt 1) { $g.DrawLines($t.Pen, $seg.ToArray()) }
@@ -2282,6 +2307,38 @@ function Draw-Graph {
         }
         & $flush
     }
+
+    # Highlight pass (separate from the normal drawing above, and it can never stop it): dim everything,
+    # then redraw only the selected target thick and on top.
+    try {
+        $hlTarget = $null
+        if ($script:LiveSel) { foreach ($tx in $script:Targets) { if ($tx.Name -eq $script:LiveSel) { $hlTarget = $tx; break } } }
+        if ($hlTarget -and -not $onlyName) {
+            $dimBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(165, $C.Bg))
+            $g.FillRectangle($dimBrush, [single]$ml, [single]$mt, [single]$pw, [single]$ph)
+            $dimBrush.Dispose()
+            $hlPen = New-Object System.Drawing.Pen($hlTarget.Color, [single](3.5 * $k))
+            $hlPen.LineJoin = 'Round'
+            $hlSeg = New-Object System.Collections.Generic.List[System.Drawing.PointF]
+            foreach ($hs in $hlTarget.Samples) {
+                if ($hs.T -lt $t0) { continue }
+                $hx2 = [single]($ml + ($hs.T - $t0).TotalSeconds * $xs)
+                if ($null -eq $hs.Rtt) {
+                    if ($hlSeg.Count -gt 1) { $g.DrawLines($hlPen, $hlSeg.ToArray()) }
+                    elseif ($hlSeg.Count -eq 1) { $g.FillEllipse($hlTarget.Brush, $hlSeg[0].X - 3, $hlSeg[0].Y - 3, 6, 6) }
+                    $hlSeg.Clear()
+                    $g.DrawLine($gd.Loss, $hx2, $mt, $hx2, $baseY)
+                    $g.FillPolygon($gd.LossB, @([System.Drawing.PointF]::new($hx2, $baseY - 7 * $k), [System.Drawing.PointF]::new($hx2 - 4 * $k, $baseY), [System.Drawing.PointF]::new($hx2 + 4 * $k, $baseY)))
+                } else {
+                    $hy2 = [single]($baseY - ([math]::Min($hs.Rtt, $ymax) / $ymax) * $ph)
+                    $hlSeg.Add([System.Drawing.PointF]::new($hx2, $hy2))
+                }
+            }
+            if ($hlSeg.Count -gt 1) { $g.DrawLines($hlPen, $hlSeg.ToArray()) }
+            elseif ($hlSeg.Count -eq 1) { $g.FillEllipse($hlTarget.Brush, $hlSeg[0].X - 3, $hlSeg[0].Y - 3, 6, 6) }
+            $hlPen.Dispose()
+        }
+    } catch { }
     $g.ResetClip()
 
     # Legend

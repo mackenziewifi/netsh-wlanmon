@@ -51,6 +51,7 @@ A slim second row shows the **Wi-Fi adapter** (driver description, interface nam
 - Purple dashed vertical lines mark roams. The grey line is your signal strength on the right axis; untick **Show signal (RSSI)** to hide it.
 - **Time window** switches between 1, 5, 15 and 30 minutes. Hover the graph to read exact values at that moment.
 - The table underneath shows Last, Min, Avg, Max, Jitter, Loss and Samples for each target over the selected window.
+- **Highlight one target:** click its row in the table. The graph dims everything and redraws that target's line thick and on top, with its lost-ping markers. Tick **Show only the selected target** to hide the other targets completely instead (the latency scale still covers all targets). Press **Clear highlight** to go back to showing everything. The highlight is cleared if the table is rebuilt, for example when a DNS target is added or removed after a roam.
 
 ### Spectrum
 Shows every access point your adapter can see, one chart each for 2.4, 5 and 6 GHz.
