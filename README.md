@@ -57,7 +57,7 @@ A slim second row shows the **Wi-Fi adapter** (driver description, interface nam
 Shows every access point your adapter can see, one chart each for 2.4, 5 and 6 GHz.
 - Each AP is a trapezoid on its channel. Its width is the AP's real channel width (20/40/80/160 MHz) and its height is its signal strength. APs with the same SSID share a colour. Your connected AP is drawn thicker and marked ● in the table.
 - A colour strip under each chart shows channel utilization for that part of the band: green under 30%, amber 30–60%, red over 60%, grey when unknown.
-- **Show bands:** tick or untick **2.4 GHz**, **5 GHz** and **6 GHz** above the charts. The bands left ticked share the chart area equally, so leaving just one ticked makes it fill the whole area. The choice resets to all three when the app restarts.
+- **Show bands:** tick or untick **2.4 GHz**, **5 GHz** and **6 GHz** above the charts. The bands left ticked share the chart area equally, so leaving just one ticked makes it fill the whole area. The AP table underneath is filtered the same way and only lists APs on the ticked bands (the count in the info line still covers all bands). The choice resets to all three when the app restarts.
 - Hover a shape for SSID, BSSID, channel, width, signal, utilization and client count.
 - Click a row in the table to highlight that AP on the charts: only that BSSID gets a white outline and its SSID label, and it is drawn on top. Every other AP dims. You can also click a shape on a chart to select its row. Click empty space to clear.
 - Drag the thin bar between the charts and the table to give either one more room.

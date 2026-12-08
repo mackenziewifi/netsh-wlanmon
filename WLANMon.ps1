@@ -1177,7 +1177,7 @@ function Build-UI {
     $bx = 100
     foreach ($bn in '2.4 GHz', '5 GHz', '6 GHz') {
         $cb = New-Ctl CheckBox @{ Text = $bn; Checked = [bool]$script:SpecBandOn[$bn]; ForeColor = $C.Text; AutoSize = $true; Cursor = 'Hand'; Tag = $bn; Location = (New-Object System.Drawing.Point($bx, 38)) }
-        $cb.Add_CheckedChanged({ param($s, $e) $script:SpecBandOn["$($s.Tag)"] = $s.Checked; $script:ui.SpecGraph.Invalidate() })
+        $cb.Add_CheckedChanged({ param($s, $e) $script:SpecBandOn["$($s.Tag)"] = $s.Checked; Update-SpectrumTable; $script:ui.SpecGraph.Invalidate() })
         $stool.Controls.Add($cb)
         $bx += 80
     }
@@ -1825,6 +1825,7 @@ function Update-SpectrumTable {
     $conn = ''
     if ($script:Wlan -and $script:Wlan.Connected) { $conn = "$($script:Wlan.Bssid)".ToLowerInvariant() }
     $rows = foreach ($a in $script:Spectrum) {
+        if ($script:SpecBandOn.ContainsKey($a.BandText) -and -not $script:SpecBandOn[$a.BandText]) { continue }   # band hidden by its checkbox
         [pscustomobject]@{
             Connected = ($a.Bssid -eq $conn); Ssid = $a.Ssid; Bssid = $a.Bssid; BandNum = $a.BandNum; BandText = $a.BandText
             Channel = $a.Channel; Dbm = $a.Dbm; SignalPct = $a.SignalPct; Radio = $a.Radio; Auth = $a.Auth
