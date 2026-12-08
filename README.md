@@ -58,6 +58,10 @@ Shows every access point your adapter can see, one chart each for 2.4, 5 and 6 G
 - Each AP is a trapezoid on its channel. Its width is the AP's real channel width (20/40/80/160 MHz) and its height is its signal strength. APs with the same SSID share a colour. Your connected AP is drawn thicker and marked ● in the table.
 - A colour strip under each chart shows channel utilization for that part of the band: green under 30%, amber 30–60%, red over 60%, grey when unknown.
 - **Show bands:** tick or untick **2.4 GHz**, **5 GHz** and **6 GHz** above the charts. The bands left ticked share the chart area equally, so leaving just one ticked makes it fill the whole area. The AP table underneath is filtered the same way and only lists APs on the ticked bands (the count in the info line still covers all bands). The choice resets to all three when the app restarts.
+- **Filter:** type in the **Filter** box on the toolbar to narrow both the charts and the AP table as you type; **Clear** empties it. It works together with the band checkboxes. Separate terms with spaces; every term must match.
+  - A plain term is a case-insensitive substring match against SSID, BSSID, band, channel, width, radio and security (e.g. `corp`, `5 GHz`, `ax`).
+  - Prefix a term with a field to search only that field: `ssid:`, `bssid:`, `band:`, `radio:`, `auth:` (substring), `ch:` / `channel:` and `width:` (exact, so `ch:36` does not match 136), and `dbm:` with an optional comparison (`dbm:>-70`, `dbm:<=-80`, `dbm:-65`).
+  - Example: `ssid:corp band:5 dbm:>-70`. The filter resets when the app restarts.
 - Hover a shape for SSID, BSSID, channel, width, signal, utilization and client count.
 - Click a row in the table to highlight that AP on the charts: only that BSSID gets a white outline and its SSID label, and it is drawn on top. Every other AP dims. You can also click a shape on a chart to select its row. Click empty space to clear.
 - Drag the thin bar between the charts and the table to give either one more room.

@@ -581,6 +581,7 @@ $script:SpecHoldSec = 120     # keep an AP in the list this long after it last a
 $script:SpecScanNext = [datetime]::MinValue   # next automatic scan request while the Spectrum page is open
 $script:SpecBurst = 0 # extra quick refreshes left after pressing Scan now
 $script:SpecBandOn = @{ '2.4 GHz' = $true; '5 GHz' = $true; '6 GHz' = $true }   # which band charts are shown
+$script:SpecFilter = ''          # text filter for the Spectrum table and charts (see Test-SpecFilter)
 $script:SpecColKeys = @('Connected', 'Ssid', 'Bssid', 'BandNum', 'Channel', 'Width', 'Dbm', 'SignalPct', 'Util', 'Stations', 'Radio', 'Auth')
 $script:SpecColBase = @('●', 'SSID', 'BSSID', 'Band', 'Channel', 'Width', 'Signal (dBm)', 'Signal %', 'Util %', 'Clients', 'Radio', 'Security')
 
@@ -1184,6 +1185,21 @@ function Build-UI {
     # Windows' own scan cache loses APs between scans (DFS 5 GHz channels especially), so ask for a scan every 10 s while this page is open
     $ui.ChkSpecAuto = New-Ctl CheckBox @{ Text = 'Auto-scan every 10 s while this page is open'; Checked = $false; ForeColor = $C.Text; AutoSize = $true; Cursor = 'Hand'; Location = (New-Object System.Drawing.Point(($bx + 20), 38)) }
     $stool.Controls.Add($ui.ChkSpecAuto)
+    # Filter: space-separated terms (all must match). Plain term = substring of any field; field:value limits it to one field
+    $stool.Controls.Add((New-Lbl 'Filter:' $script:Fonts.Body $C.Muted @{ Location = (New-Object System.Drawing.Point(680, 40)); Size = (New-Object System.Drawing.Size(46, 20)) }))
+    $ui.SpecFilter = New-Ctl TextBox @{ Location = (New-Object System.Drawing.Point(728, 37)); Width = 240 }
+    Set-DarkInput $ui.SpecFilter
+    $ui.SpecFilter.Add_TextChanged({
+            $script:SpecFilter = $script:ui.SpecFilter.Text
+            Update-SpectrumTable
+            $script:ui.SpecGraph.Invalidate()
+        })
+    $ui.SpecFilterClear = New-FlatButton 'Clear' 56
+    $ui.SpecFilterClear.Height = 24
+    $ui.SpecFilterClear.Location = New-Object System.Drawing.Point(974, 36)
+    $ui.SpecFilterClear.Add_Click({ $script:ui.SpecFilter.Text = '' })
+    $stool.Controls.AddRange(@($ui.SpecFilter, $ui.SpecFilterClear))
+    (New-Object System.Windows.Forms.ToolTip).SetToolTip($ui.SpecFilter, "Space-separated terms, all must match. Plain text searches SSID, BSSID, band, channel, width, radio and auth.`nField search: ssid:  bssid:  band:  ch:  width:  radio:  auth:  dbm:>-70  (e.g. 'ssid:corp band:5 ch:36')")
     # Warning strip: its own docked panel under the toolbar, so it never depends on pixel positions or display scaling
     $ui.SpecWarn = New-Lbl '⚠ Active scanning (Scan now or auto-scan) takes the radio off your channel for a moment, so you may see latency spikes or lost pings on the Live graph while a scan is running.' $script:Fonts.Body $C.Warn @{ Dock = 'Fill'; AutoEllipsis = $false; TextAlign = 'MiddleLeft'; BackColor = $C.Panel }
     $swarn = New-Ctl Panel @{ Dock = 'Top'; Height = 44; BackColor = $C.Panel; Padding = (New-Object System.Windows.Forms.Padding(12, 0, 12, 0)) }
@@ -1819,6 +1835,40 @@ function Update-Spectrum {
     $script:ui.SpecGraph.Invalidate()
 }
 
+function Test-SpecFilter {
+    # True when the AP matches every term of the filter box (blank filter matches everything)
+    param($Ap)
+    $f = "$($script:SpecFilter)".Trim()
+    if (-not $f) { return $true }
+    foreach ($term in ($f -split '\s+')) {
+        if (-not $term) { continue }
+        if ($term -match '^(ssid|bssid|band|ch|channel|width|radio|auth|dbm):(.*)$') {
+            $field = $Matches[1]; $val = $Matches[2]
+            if (-not $val) { continue }
+            switch ($field) {
+                'ssid'    { if ("$($Ap.Ssid)" -notlike "*$val*") { return $false } }
+                'bssid'   { if ("$($Ap.Bssid)" -notlike "*$val*") { return $false } }
+                'band'    { if ("$($Ap.BandText)" -notlike "*$val*") { return $false } }
+                { $_ -in 'ch', 'channel' } { if ("$($Ap.Channel)" -ne $val) { return $false } }
+                'width'   { if ("$($Ap.Width)" -ne ($val -replace '(?i)mhz$', '')) { return $false } }
+                'radio'   { if ("$($Ap.Radio)" -notlike "*$val*") { return $false } }
+                'auth'    { if ("$($Ap.Auth)" -notlike "*$val*") { return $false } }
+                'dbm'     {
+                    if ($val -match '^([<>]=?)?(-?\d+)$') {
+                        $n = [int]$Matches[2]; $d = [int]$Ap.Dbm
+                        $ok = switch ($Matches[1]) { '>' { $d -gt $n } '>=' { $d -ge $n } '<' { $d -lt $n } '<=' { $d -le $n } default { $d -eq $n } }
+                        if (-not $ok) { return $false }
+                    }
+                }
+            }
+            continue
+        }
+        $hay = "$($Ap.Ssid) $($Ap.Bssid) $($Ap.BandText) ch$($Ap.Channel) $($Ap.Channel) $($Ap.Width) $($Ap.Radio) $($Ap.Auth)"
+        if ($hay -notlike "*$term*") { return $false }
+    }
+    return $true
+}
+
 function Update-SpectrumTable {
     $lv = $script:ui.SpecList
     $C = $script:C
@@ -1826,6 +1876,7 @@ function Update-SpectrumTable {
     if ($script:Wlan -and $script:Wlan.Connected) { $conn = "$($script:Wlan.Bssid)".ToLowerInvariant() }
     $rows = foreach ($a in $script:Spectrum) {
         if ($script:SpecBandOn.ContainsKey($a.BandText) -and -not $script:SpecBandOn[$a.BandText]) { continue }   # band hidden by its checkbox
+        if (-not (Test-SpecFilter $a)) { continue }
         [pscustomobject]@{
             Connected = ($a.Bssid -eq $conn); Ssid = $a.Ssid; Bssid = $a.Bssid; BandNum = $a.BandNum; BandText = $a.BandText
             Channel = $a.Channel; Dbm = $a.Dbm; SignalPct = $a.SignalPct; Radio = $a.Radio; Auth = $a.Auth
@@ -1909,7 +1960,7 @@ function Draw-Spectrum {
         $ph = $secH - 20 * $k - 28 * $k
         $bottom = $top + $ph
         $fmin = $b.Min; $frng = $b.Max - $b.Min
-        $bandAps = @($aps | Where-Object { $_.BandNum -eq $b.Num })
+        $bandAps = @($aps | Where-Object { $_.BandNum -eq $b.Num -and (Test-SpecFilter $_) })
 
         $g.FillRectangle($gd.PanelB, [single]0, [single]$y0, [single]$w, [single]$secH)
         $plural = $(if ($bandAps.Count -ne 1) { 's' } else { '' })
