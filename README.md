@@ -142,7 +142,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File .\WLANMo
 - Ping uses .NET's `Ping` class directly. It does not run `ping.exe`, and typed host names are validated before use.
 - This is a beta. It has been run on Windows PowerShell 5.1; please report anything odd.
 
-See [PLAN.md](PLAN.md) for the design notes.
 
 ## Version history
 
